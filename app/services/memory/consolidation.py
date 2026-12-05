@@ -419,3 +419,189 @@ class MemoryConsolidator:
             return json_module.loads(raw)
         except json_module.JSONDecodeError:
             return None
+
+
+async def sync_user_memory_delta(
+    db: AsyncSession,
+    owner_mid: int,
+    affected_node_ids: list[int],
+    session_id: Optional[str] = None,
+    event_type: str = "update",
+    quality: Optional[int] = None,
+) -> dict:
+    """事件驱动增量记忆同步 (T30.2)
+
+    在编译完成、对战判分、SRS 复习后自动增量刷新对应节点的 MemoryNode、
+    MemoryEdge 与 UserMastery，淘汰手工全量同步依赖。
+    """
+    from app.models import (
+        KnowledgeEdge,
+        KnowledgeNode,
+        MemoryEdge,
+        MemoryNode,
+        UserMastery,
+    )
+    from app.services.memory.forgetting import determine_memory_layer, reinforce_memory
+
+    clean_ids = [int(nid) for nid in affected_node_ids if isinstance(nid, int) and nid > 0]
+    if not clean_ids:
+        return {"synced_nodes": 0, "synced_edges": 0, "mastery_updated": 0}
+
+    now = datetime.utcnow()
+    synced_nodes = 0
+    synced_edges = 0
+    mastery_updated = 0
+    kn_to_mem: dict[int, MemoryNode] = {}
+
+    kn_res = await db.execute(
+        select(KnowledgeNode).where(
+            KnowledgeNode.id.in_(clean_ids),
+            KnowledgeNode.owner_mid == owner_mid,
+        )
+    )
+    kn_rows = kn_res.scalars().all()
+
+    for kn in kn_rows:
+        norm = (kn.normalized_name or kn.name or "").strip().lower()
+        mem_res = await db.execute(
+            select(MemoryNode).where(
+                MemoryNode.owner_mid == owner_mid,
+                (MemoryNode.knowledge_node_id == kn.id) | (MemoryNode.normalized_name == norm),
+            )
+        )
+        mem = mem_res.scalars().first()
+        if mem is None:
+            mem = MemoryNode(
+                memory_type="episodic" if (kn.source_count or 1) <= 1 else "semantic",
+                memory_layer="short_term",
+                name=kn.name,
+                normalized_name=norm,
+                content=kn.definition or "",
+                definition=kn.definition or "",
+                base_strength=max(0.4, float(kn.confidence or 0.5)),
+                stability=1.0,
+                recall_count=0,
+                confidence=float(kn.confidence or 0.5),
+                source_count=kn.source_count or 1,
+                difficulty=kn.difficulty or 1,
+                knowledge_node_id=kn.id,
+                session_id=session_id or kn.session_id,
+                owner_mid=owner_mid,
+            )
+            db.add(mem)
+            await db.flush()
+        else:
+            if mem.knowledge_node_id is None:
+                mem.knowledge_node_id = kn.id
+            if kn.definition and not mem.definition:
+                mem.definition = kn.definition
+                mem.content = kn.definition
+
+        if event_type in ("game_answer", "srs_review"):
+            q = 3 if quality is None else max(0, min(5, int(quality)))
+            if q >= 3:
+                new_str, new_stab = reinforce_memory(
+                    float(mem.base_strength or 0.5),
+                    float(mem.stability or 1.0),
+                    int(mem.recall_count or 0),
+                )
+                mem.base_strength = min(1.0, new_str)
+                mem.stability = new_stab
+            else:
+                mem.base_strength = max(0.2, float(mem.base_strength or 0.5) * 0.85)
+                mem.stability = max(0.5, float(mem.stability or 1.0) * 0.8)
+            mem.recall_count = int(mem.recall_count or 0) + 1
+            mem.last_recall = now
+            mem.memory_layer = determine_memory_layer(
+                float(mem.base_strength or 0.5),
+                mem.recall_count,
+                mem.created_at or now,
+                datetime.now(timezone.utc),
+            ).value
+
+            # 同步更新 UserMastery
+            eff_sess = session_id or mem.session_id or f"mid_{owner_mid}"
+            m_res = await db.execute(
+                select(UserMastery).where(
+                    UserMastery.session_id == eff_sess,
+                    UserMastery.concept_id == kn.id,
+                )
+            )
+            mastery = m_res.scalar_one_or_none()
+            if mastery is None:
+                mastery = UserMastery(
+                    session_id=eff_sess,
+                    concept_id=kn.id,
+                    mastery_level=min(5, max(1, q)) if q >= 3 else 1,
+                    last_reviewed_at=now,
+                )
+                db.add(mastery)
+            else:
+                if q >= 4:
+                    mastery.mastery_level = min(5, int(mastery.mastery_level or 0) + 1)
+                elif q <= 1:
+                    mastery.mastery_level = max(0, int(mastery.mastery_level or 1) - 1)
+                mastery.last_reviewed_at = now
+            mastery_updated += 1
+
+        mem.updated_at = now
+        kn_to_mem[kn.id] = mem
+        synced_nodes += 1
+
+    # 增量同步关联的知识边到 MemoryEdge
+    edge_res = await db.execute(
+        select(KnowledgeEdge).where(
+            KnowledgeEdge.owner_mid == owner_mid,
+            (KnowledgeEdge.source_node_id.in_(clean_ids)) | (KnowledgeEdge.target_node_id.in_(clean_ids)),
+        )
+    )
+    for ke in edge_res.scalars().all():
+        src_mem = kn_to_mem.get(ke.source_node_id)
+        tgt_mem = kn_to_mem.get(ke.target_node_id)
+        if src_mem is None:
+            r = await db.execute(
+                select(MemoryNode).where(
+                    MemoryNode.owner_mid == owner_mid,
+                    MemoryNode.knowledge_node_id == ke.source_node_id,
+                )
+            )
+            src_mem = r.scalars().first()
+        if tgt_mem is None:
+            r = await db.execute(
+                select(MemoryNode).where(
+                    MemoryNode.owner_mid == owner_mid,
+                    MemoryNode.knowledge_node_id == ke.target_node_id,
+                )
+            )
+            tgt_mem = r.scalars().first()
+        if src_mem and tgt_mem and src_mem.id != tgt_mem.id:
+            ex = await db.execute(
+                select(MemoryEdge).where(
+                    MemoryEdge.owner_mid == owner_mid,
+                    MemoryEdge.source_id == src_mem.id,
+                    MemoryEdge.target_id == tgt_mem.id,
+                    MemoryEdge.relation_type == ke.relation_type,
+                )
+            )
+            if not ex.scalars().first():
+                db.add(
+                    MemoryEdge(
+                        source_id=src_mem.id,
+                        target_id=tgt_mem.id,
+                        relation_type=ke.relation_type,
+                        weight=ke.weight or 1.0,
+                        confidence=ke.confidence or 0.5,
+                        evidence_segment_id=ke.evidence_segment_id,
+                        evidence_video_bvid=ke.evidence_video_bvid,
+                        session_id=session_id or ke.session_id,
+                        owner_mid=owner_mid,
+                    )
+                )
+                synced_edges += 1
+
+    await db.commit()
+    return {
+        "synced_nodes": synced_nodes,
+        "synced_edges": synced_edges,
+        "mastery_updated": mastery_updated,
+    }

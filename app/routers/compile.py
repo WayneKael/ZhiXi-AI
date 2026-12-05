@@ -20,14 +20,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_context
 from app.models import (
-    Concept, Claim, ConceptRelation, Segment, VideoCache,
+    Concept, Claim, ConceptRelation, Segment, VideoCache, CompileJob,
 )
 from app.config import settings
-from app.services.knowledge_compiler import compile_video, _fmt_time
+from app.services.knowledge_compiler import compile_video, _fmt_time, CompileAbortError
 from app.services.bilibili import BilibiliService
 from app.services.content_fetcher import ContentFetcher
 from app.services.asr import ASRService
-from app.utils import resolve_owner_mid as _resolve_owner_mid
+from app.services.state_store import state_store
+from app.utils import resolve_owner_mid as _resolve_owner_mid, require_owner_mid
 from app.routers.auth import get_session
 
 router = APIRouter(prefix="/compile", tags=["知识编译"])
@@ -77,10 +78,124 @@ def _extract_season_name(video_info: dict) -> Optional[str]:
     return None
 
 
-# ==================== 任务状态存储 ====================
+# ==================== 任务状态存储（StateStore + CompileJob 双写持久化 T29.3） ====================
 
-compile_tasks: dict[str, dict] = {}
+COMPILE_STATE_TTL_SECONDS = 86400
 compile_task_lock = asyncio.Lock()
+
+
+def _compile_store_key(task_id: str) -> str:
+    return f"zhixi:compile:{task_id}"
+
+
+async def _save_compile_job(
+    task_id: str,
+    owner_mid: int,
+    session_id: str,
+    source_id: str,
+    status: str,
+    stage: str,
+    progress: float,
+    message: str,
+    error_code: Optional[str] = None,
+    page_cid: Optional[int] = None,
+    source_type: str = "bilibili",
+    db: Optional[AsyncSession] = None,
+) -> dict:
+    payload = {
+        "task_id": task_id,
+        "owner_mid": owner_mid,
+        "session_id": session_id,
+        "source_type": source_type,
+        "source_id": source_id,
+        "bvid": source_id,
+        "page_cid": page_cid,
+        "status": status,
+        "stage": stage,
+        "progress": progress,
+        "message": message,
+        "error_code": error_code,
+    }
+    await state_store.set_json(
+        _compile_store_key(task_id),
+        payload,
+        ttl_seconds=COMPILE_STATE_TTL_SECONDS,
+    )
+
+    async def _upsert(session: AsyncSession) -> None:
+        res = await session.execute(select(CompileJob).where(CompileJob.task_id == task_id))
+        job = res.scalar_one_or_none()
+        if job is None:
+            job = CompileJob(
+                task_id=task_id,
+                owner_mid=owner_mid,
+                session_id=session_id,
+                source_type=source_type,
+                source_id=source_id,
+                page_cid=page_cid,
+                status=status,
+                stage=stage,
+                progress=progress,
+                message=message,
+                error_code=error_code,
+            )
+            session.add(job)
+        else:
+            job.status = status
+            job.stage = stage
+            job.progress = progress
+            job.message = message
+            job.error_code = error_code
+        await session.commit()
+
+    if db is not None:
+        await _upsert(db)
+    else:
+        async with get_db_context() as session:
+            await _upsert(session)
+    return payload
+
+
+async def _load_compile_job(
+    task_id: str,
+    owner_mid: int,
+    db: Optional[AsyncSession] = None,
+) -> Optional[dict]:
+    cached = await state_store.get_json(_compile_store_key(task_id))
+    if cached is not None:
+        if int(cached.get("owner_mid", -1)) != owner_mid:
+            return None
+        return cached
+
+    async def _fetch(session: AsyncSession) -> Optional[dict]:
+        res = await session.execute(
+            select(CompileJob).where(
+                CompileJob.task_id == task_id,
+                CompileJob.owner_mid == owner_mid,
+            )
+        )
+        job = res.scalar_one_or_none()
+        if job is None:
+            return None
+        return {
+            "task_id": job.task_id,
+            "owner_mid": job.owner_mid,
+            "session_id": job.session_id,
+            "source_type": job.source_type,
+            "source_id": job.source_id,
+            "bvid": job.source_id,
+            "page_cid": job.page_cid,
+            "status": job.status,
+            "stage": job.stage,
+            "progress": job.progress,
+            "message": job.message,
+            "error_code": job.error_code,
+        }
+
+    if db is not None:
+        return await _fetch(db)
+    async with get_db_context() as session:
+        return await _fetch(session)
 
 
 # ==================== 请求/响应模型 ====================
@@ -100,10 +215,12 @@ class CompileTaskResponse(BaseModel):
 
 
 class CompileStatusResponse(BaseModel):
-    """编译状态响应"""
+    """编译状态响应 (含 C02 stage 与 T06.3 error_code)"""
     status: str  # running / completed / failed
+    stage: str = "queued"
     progress: float
     message: str
+    error_code: Optional[str] = None
 
 
 # ==================== GET /compile/pages/{bvid} ====================
@@ -167,22 +284,29 @@ async def get_video_pages(
 async def compile_video_endpoint(
     request: CompileRequest,
     background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
 ):
     """
-    启动视频知识编译（后台任务）
+    启动视频知识编译（后台任务，强制会话鉴权）
 
     将视频字幕编译为 Concept-Claim-Evidence 三级知识结构
     """
+    owner_mid = await require_owner_mid(db, request.session_id)
     task_id = str(uuid.uuid4())
 
-    compile_tasks[task_id] = {
-        "status": "running",
-        "progress": 0.0,
-        "message": "编译初始化中...",
-        "bvid": request.bvid,
-        "session_id": request.session_id,
-        "dataset_version": str(uuid.uuid4()),
-    }
+    await _save_compile_job(
+        task_id=task_id,
+        owner_mid=owner_mid,
+        session_id=request.session_id,
+        source_id=request.bvid,
+        status="running",
+        stage="queued",
+        progress=0.0,
+        message="编译初始化中...",
+        error_code=None,
+        page_cid=request.cid,
+        db=db,
+    )
 
     background_tasks.add_task(
         _compile_video_task,
@@ -191,6 +315,7 @@ async def compile_video_endpoint(
         request.session_id,
         request.cid,
         request.page_title,
+        owner_mid,
     )
 
     return CompileTaskResponse(task_id=task_id, message="编译已开始")
@@ -202,13 +327,29 @@ async def _compile_video_task(
     session_id: str,
     page_cid: Optional[int] = None,
     page_title: Optional[str] = None,
+    owner_mid: Optional[int] = None,
 ):
     """后台编译任务。page_cid 可选，用于分集编译"""
+    resolved_owner_mid = owner_mid
     try:
+        if resolved_owner_mid is None:
+            async with get_db_context() as tmp_db:
+                resolved_owner_mid = await _resolve_owner_mid(tmp_db, session_id)
+        if resolved_owner_mid is None:
+            resolved_owner_mid = 0
+
         is_single_page = bool(page_cid)
-        compile_tasks[task_id]["status"] = "running"
-        compile_tasks[task_id]["progress"] = 0.1
-        compile_tasks[task_id]["message"] = "正在获取视频内容..."
+        await _save_compile_job(
+            task_id=task_id,
+            owner_mid=resolved_owner_mid,
+            session_id=session_id,
+            source_id=bvid,
+            status="running",
+            stage="fetching_subtitle",
+            progress=0.1,
+            message="正在获取视频内容...",
+            page_cid=page_cid,
+        )
 
         session = await get_session(session_id)
         cookies = (session or {}).get("cookies", {})
@@ -223,15 +364,33 @@ async def _compile_video_task(
 
         try:
             if compile_task_lock.locked():
-                compile_tasks[task_id]["progress"] = 0.05
-                compile_tasks[task_id]["message"] = "已有视频正在编译，正在排队..."
+                await _save_compile_job(
+                    task_id=task_id,
+                    owner_mid=resolved_owner_mid,
+                    session_id=session_id,
+                    source_id=bvid,
+                    status="running",
+                    stage="queued",
+                    progress=0.05,
+                    message="已有视频正在编译，正在排队...",
+                    page_cid=page_cid,
+                )
 
             async with compile_task_lock:
-                compile_tasks[task_id]["progress"] = 0.2
-                compile_tasks[task_id]["message"] = "正在编译知识结构..."
+                await _save_compile_job(
+                    task_id=task_id,
+                    owner_mid=resolved_owner_mid,
+                    session_id=session_id,
+                    source_id=bvid,
+                    status="running",
+                    stage="extracting_graph",
+                    progress=0.2,
+                    message="正在编译知识结构...",
+                    page_cid=page_cid,
+                )
 
                 sync_video_title = page_title or bvid
-                sync_owner_mid = None
+                sync_owner_mid = resolved_owner_mid
 
                 async with get_db_context() as db:
                     vc_result = await db.execute(
@@ -260,6 +419,7 @@ async def _compile_video_task(
                                         is_processed=False,
                                         extraction_status="pending",
                                         session_id=session_id,
+                                        data_owner_mid=sync_owner_mid,
                                         content_category=_classify_from_video_info(video_info),
                                         series_key=_extract_season_key(video_info),
                                         series_name=_extract_season_name(video_info),
@@ -285,15 +445,25 @@ async def _compile_video_task(
                                 hint = "这是多集课程合集，请点击左侧展开箭头，选择单集编译。"
                             elif hours > 24:
                                 hint = "疑似多集课程合集，请检查确认。"
-                            compile_tasks[task_id]["status"] = "failed"
-                            compile_tasks[task_id]["message"] = (
-                                f"❌ 视频时长 {hours:.1f} 小时，超过编译上限 {settings.max_compile_duration / 3600:.0f} 小时。 "
-                                + hint
+                            await _save_compile_job(
+                                task_id=task_id,
+                                owner_mid=sync_owner_mid,
+                                session_id=session_id,
+                                source_id=bvid,
+                                status="failed",
+                                stage="failed",
+                                progress=0.0,
+                                message=(
+                                    f"❌ 视频时长 {hours:.1f} 小时，超过编译上限 {settings.max_compile_duration / 3600:.0f} 小时。 "
+                                    + hint
+                                ),
+                                error_code="DURATION_EXCEEDED",
+                                page_cid=page_cid,
+                                db=db,
                             )
                             logger.warning(f"[{bvid}] 编译被拒绝: 时长 {hours:.1f}h > 上限 {settings.max_compile_duration / 3600:.0f}h")
                             return
 
-                    sync_owner_mid = await _resolve_owner_mid(db, session_id)
                     sync_video_title = (video_cache.title if video_cache and video_cache.title else (page_title or bvid))
                     result = await compile_video(
                         db=db,
@@ -305,12 +475,21 @@ async def _compile_video_task(
                         page_title=page_title,
                     )
 
-                compile_tasks[task_id]["status"] = "completed"
-                compile_tasks[task_id]["progress"] = 1.0
-                compile_tasks[task_id]["message"] = (
-                    f"编译完成: {result['concept_count']} 个概念, "
-                    f"{result['claim_count']} 个论断, "
-                    f"{result['peak_count']} 个知识峰值"
+                await _save_compile_job(
+                    task_id=task_id,
+                    owner_mid=sync_owner_mid,
+                    session_id=session_id,
+                    source_id=bvid,
+                    status="completed",
+                    stage="completed",
+                    progress=1.0,
+                    message=(
+                        f"编译完成: {result['concept_count']} 个概念, "
+                        f"{result['claim_count']} 个论断, "
+                        f"{result['peak_count']} 个知识峰值"
+                    ),
+                    error_code=None,
+                    page_cid=page_cid,
                 )
                 logger.info(f"[{bvid}] 编译任务完成: {result}")
 
@@ -329,14 +508,38 @@ async def _compile_video_task(
         finally:
             await bili.close()
 
+    except CompileAbortError as e:
+        logger.warning(f"编译严格中止 [{bvid}] code={e.error_code}: {e.message}")
+        await _save_compile_job(
+            task_id=task_id,
+            owner_mid=resolved_owner_mid or 0,
+            session_id=session_id,
+            source_id=bvid,
+            status="failed",
+            stage="failed",
+            progress=0.0,
+            message=e.message,
+            error_code=e.error_code,
+            page_cid=page_cid,
+        )
+
     except Exception as e:
         error_msg = str(e)
         if "database is locked" in error_msg:
             error_msg = "数据库繁忙，请稍后重试（并发编译过多）"
         logger.error(f"编译任务失败 [{bvid}]: {e}")
-        compile_tasks[task_id]["status"] = "failed"
-        compile_tasks[task_id]["progress"] = 0.0
-        compile_tasks[task_id]["message"] = f"编译失败: {error_msg}"
+        await _save_compile_job(
+            task_id=task_id,
+            owner_mid=resolved_owner_mid or 0,
+            session_id=session_id,
+            source_id=bvid,
+            status="failed",
+            stage="failed",
+            progress=0.0,
+            message=f"编译失败: {error_msg}",
+            error_code="COMPILE_ERROR",
+            page_cid=page_cid,
+        )
 
 
 # ==================== GET /compile/status/{task_id} ====================
@@ -345,18 +548,20 @@ async def _compile_video_task(
 async def get_compile_status(
     task_id: str,
     session_id: str = Query(..., description="会话ID"),
+    db: AsyncSession = Depends(get_db),
 ):
-    """查询编译任务状态"""
-    if task_id not in compile_tasks:
+    """查询编译任务状态（优先 StateStore，重启后自动回源 CompileJob 持久化表）"""
+    owner_mid = await require_owner_mid(db, session_id)
+    task = await _load_compile_job(task_id, owner_mid=owner_mid, db=db)
+    if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    task = compile_tasks[task_id]
-    if task.get("session_id") != session_id:
-        raise HTTPException(status_code=404, detail="任务不存在")
     return CompileStatusResponse(
         status=task["status"],
+        stage=task.get("stage", task["status"]),
         progress=task["progress"],
         message=task["message"],
+        error_code=task.get("error_code"),
     )
 
 
@@ -366,27 +571,25 @@ async def get_compile_status(
 async def stream_compile_status(
     task_id: str,
     session_id: str = Query(..., description="会话ID"),
+    db: AsyncSession = Depends(get_db),
 ):
     """通过 SSE 实时推送编译进度（替代轮询）"""
-    if task_id not in compile_tasks:
-        raise HTTPException(status_code=404, detail="任务不存在")
-
-    task = compile_tasks[task_id]
-    if task.get("session_id") != session_id:
+    owner_mid = await require_owner_mid(db, session_id)
+    task = await _load_compile_job(task_id, owner_mid=owner_mid, db=db)
+    if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
     async def event_stream():
-        last_progress = -1
+        last_key = None
         while True:
-            task = compile_tasks.get(task_id)
-            if not task:
+            cur = await _load_compile_job(task_id, owner_mid=owner_mid)
+            if not cur:
                 break
-            current_progress = task.get("progress", 0)
-            # 仅在进度变化时推送
-            if current_progress != last_progress:
-                last_progress = current_progress
-                yield f"data: {json.dumps({'status': task['status'], 'progress': current_progress, 'message': task['message']})}\n\n"
-            if task["status"] in ("completed", "failed"):
+            cur_key = (cur.get("status"), cur.get("stage"), cur.get("progress"), cur.get("error_code"))
+            if cur_key != last_key:
+                last_key = cur_key
+                yield f"data: {json.dumps({'status': cur['status'], 'stage': cur.get('stage', cur['status']), 'progress': cur.get('progress', 0), 'message': cur['message'], 'error_code': cur.get('error_code')}, ensure_ascii=False)}\n\n"
+            if cur["status"] in ("completed", "failed"):
                 break
             await asyncio.sleep(1.5)
 

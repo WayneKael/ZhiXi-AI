@@ -1,0 +1,649 @@
+{
+  "course_id": "ds_algo_core_v1",
+  "course_title": "数据结构与算法核心课（高校基准评测集）",
+  "version": "1.0.0",
+  "description": "面向知析 ZhiXi v3.0 评测与免扫码演示的单一高校核心课基准集：4 个含分 P 视频、10 道黄金问答（8 资料内 + 2 超纲）、5 核心概念 15 道同考点变式题、4 条前置依赖边。",
+  "videos": [
+    {
+      "bvid": "BV1DS0001ALG",
+      "source_type": "bilibili",
+      "title": "第1讲 递归与分治策略：终止条件与调用栈剖析",
+      "owner_name": "算法基础教研组",
+      "duration": 960,
+      "expected_modalities": ["subtitle", "ocr_frame"],
+      "pages": [
+        {
+          "page": 1,
+          "cid": 100101,
+          "part": "P1 递归三要素与调用栈展开",
+          "duration_sec": 480
+        },
+        {
+          "page": 2,
+          "cid": 100102,
+          "part": "P2 分治法主定理与时间复杂度推导",
+          "duration_sec": 480
+        }
+      ],
+      "segments": [
+        {
+          "page_cid": 100101,
+          "segment_index": 0,
+          "start_time": 45,
+          "end_time": 125,
+          "modality_type": "subtitle",
+          "text": "递归函数必须包含两个核心部分：递归终止条件（基准情形 Base Case）和递归递推关系。若缺少可达的终止条件，函数调用栈会持续压栈直至触发栈溢出（Stack Overflow）。"
+        },
+        {
+          "page_cid": 100101,
+          "segment_index": 1,
+          "start_time": 210,
+          "end_time": 295,
+          "modality_type": "ocr_frame",
+          "text": "板书代码边界：int fact(int n) { if (n <= 1) return 1; return n * fact(n - 1); } 调用栈空间复杂度为 O(n)，每次调用保存返回地址与局部变量帧。"
+        },
+        {
+          "page_cid": 100102,
+          "segment_index": 2,
+          "start_time": 110,
+          "end_time": 205,
+          "modality_type": "subtitle",
+          "text": "分治法将规模为 n 的问题拆分为若干相互独立的子问题，递归求解后再合并结果。归并排序递推式 T(n)=2T(n/2)+O(n)，由主定理可得时间复杂度为 O(n log n)。"
+        }
+      ]
+    },
+    {
+      "bvid": "BV1DS0002ALG",
+      "source_type": "bilibili",
+      "title": "第2讲 二分查找与单调性边界条件精讲",
+      "owner_name": "算法基础教研组",
+      "duration": 720,
+      "expected_modalities": ["subtitle", "ocr_frame"],
+      "pages": [
+        {
+          "page": 1,
+          "cid": 100201,
+          "part": "P1 左闭右闭与左闭右开区间不变量",
+          "duration_sec": 720
+        }
+      ],
+      "segments": [
+        {
+          "page_cid": 100201,
+          "segment_index": 0,
+          "start_time": 80,
+          "end_time": 165,
+          "modality_type": "subtitle",
+          "text": "二分查找的前提是搜索区间具备单调性。每次比较中间元素将搜索区间减半，时间复杂度稳定为 O(log n)，远优于线性查找的 O(n)。"
+        },
+        {
+          "page_cid": 100201,
+          "segment_index": 1,
+          "start_time": 320,
+          "end_time": 410,
+          "modality_type": "ocr_frame",
+          "text": "板书防溢出写法：mid = left + (right - left) // 2；左闭右闭 [left, right] 循环条件为 left <= right，右边界收缩为 right = mid - 1，避免死循环。"
+        }
+      ]
+    },
+    {
+      "bvid": "BV1DS0003ALG",
+      "source_type": "bilibili",
+      "title": "第3讲 树形结构与深度优先遍历 DFS",
+      "owner_name": "算法基础教研组",
+      "duration": 840,
+      "expected_modalities": ["subtitle", "ocr_frame"],
+      "pages": [
+        {
+          "page": 1,
+          "cid": 100301,
+          "part": "P1 二叉树前中后序递归与显式栈模拟",
+          "duration_sec": 840
+        }
+      ],
+      "segments": [
+        {
+          "page_cid": 100301,
+          "segment_index": 0,
+          "start_time": 95,
+          "end_time": 185,
+          "modality_type": "subtitle",
+          "text": "深度优先搜索（DFS）沿着树的分支尽可能深入探索，到达叶节点或空指针后再回溯。二叉树前序、中序、后序遍历本质上都是递归或显式栈实现的 DFS。"
+        },
+        {
+          "page_cid": 100301,
+          "segment_index": 1,
+          "start_time": 415,
+          "end_time": 500,
+          "modality_type": "subtitle",
+          "text": "对二叉搜索树（BST）执行中序遍历（左-根-右），可以得到严格单调递增的有序序列，这一性质常用于合法性校验与第 k 小元素查询。"
+        }
+      ]
+    },
+    {
+      "bvid": "BV1DS0004ALG",
+      "source_type": "bilibili",
+      "title": "第4讲 动态规划入门：最优子结构与状态转移方程",
+      "owner_name": "算法基础教研组",
+      "duration": 1080,
+      "expected_modalities": ["subtitle", "ocr_frame"],
+      "pages": [
+        {
+          "page": 1,
+          "cid": 100401,
+          "part": "P1 重叠子问题、记忆化搜索与自底向上 DP",
+          "duration_sec": 1080
+        }
+      ],
+      "segments": [
+        {
+          "page_cid": 100401,
+          "segment_index": 0,
+          "start_time": 130,
+          "end_time": 225,
+          "modality_type": "subtitle",
+          "text": "动态规划（DP）适用于同时满足最优子结构与重叠子问题性质的优化问题。与分治法不同，DP 的子问题彼此重叠，通过备忘录或 DP 表缓存中间结果可避免指数级重复计算。"
+        },
+        {
+          "page_cid": 100401,
+          "segment_index": 1,
+          "start_time": 540,
+          "end_time": 640,
+          "modality_type": "ocr_frame",
+          "text": "0-1 背包状态转移方程：dp[i][w] = max(dp[i-1][w], dp[i-1][w-weight[i]] + value[i])；压缩为一维滚动数组时，容量 w 必须倒序遍历以保证每件物品最多选取一次。"
+        }
+      ]
+    }
+  ],
+  "concepts": [
+    {
+      "name": "递归与调用栈",
+      "definition": "函数直接或间接调用自身，必须具备可达的终止条件与递推关系，每次调用在调用栈上保存上下文帧。",
+      "difficulty": 2,
+      "bvid": "BV1DS0001ALG"
+    },
+    {
+      "name": "分治法",
+      "definition": "将大问题划分为若干相互独立的同构子问题递归求解后再合并结果的算法策略。",
+      "difficulty": 3,
+      "bvid": "BV1DS0001ALG"
+    },
+    {
+      "name": "二分查找",
+      "definition": "在满足单调性的区间上通过中点比较不断将搜索范围减半，实现 O(log n) 检索的算法。",
+      "difficulty": 2,
+      "bvid": "BV1DS0002ALG"
+    },
+    {
+      "name": "深度优先搜索",
+      "definition": "沿着分支尽可能深入探索并在无路可走时回溯的图/树遍历策略，可由递归或显式栈实现。",
+      "difficulty": 3,
+      "bvid": "BV1DS0003ALG"
+    },
+    {
+      "name": "动态规划",
+      "definition": "利用最优子结构与重叠子问题性质，通过缓存子问题最优解与状态转移方程求解优化问题的方法。",
+      "difficulty": 4,
+      "bvid": "BV1DS0004ALG"
+    }
+  ],
+  "edges": [
+    {
+      "source": "递归与调用栈",
+      "target": "分治法",
+      "relation_type": "prerequisite",
+      "confidence": 0.92,
+      "evidence_bvid": "BV1DS0001ALG"
+    },
+    {
+      "source": "递归与调用栈",
+      "target": "深度优先搜索",
+      "relation_type": "prerequisite",
+      "confidence": 0.94,
+      "evidence_bvid": "BV1DS0003ALG"
+    },
+    {
+      "source": "分治法",
+      "target": "动态规划",
+      "relation_type": "prerequisite",
+      "confidence": 0.89,
+      "evidence_bvid": "BV1DS0004ALG"
+    },
+    {
+      "source": "深度优先搜索",
+      "target": "动态规划",
+      "relation_type": "prerequisite",
+      "confidence": 0.88,
+      "evidence_bvid": "BV1DS0004ALG"
+    }
+  ],
+  "qa_pairs": [
+    {
+      "id": "qa_01",
+      "question": "递归函数如果缺少终止条件会导致什么后果？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0001ALG",
+      "expected_cid": 100101,
+      "expected_start_sec": 45,
+      "expected_end_sec": 125,
+      "required_keywords": ["终止条件", "调用栈", "栈溢出"]
+    },
+    {
+      "id": "qa_02",
+      "question": "阶乘递归函数的调用栈空间复杂度是多少？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0001ALG",
+      "expected_cid": 100101,
+      "expected_start_sec": 210,
+      "expected_end_sec": 295,
+      "required_keywords": ["O(n)", "调用栈"]
+    },
+    {
+      "id": "qa_03",
+      "question": "归并排序的时间复杂度是如何通过主定理推导的？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0001ALG",
+      "expected_cid": 100102,
+      "expected_start_sec": 110,
+      "expected_end_sec": 205,
+      "required_keywords": ["T(n)=2T(n/2)+O(n)", "O(n log n)"]
+    },
+    {
+      "id": "qa_04",
+      "question": "二分查找的核心前提和时间复杂度分别是什么？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0002ALG",
+      "expected_cid": 100201,
+      "expected_start_sec": 80,
+      "expected_end_sec": 165,
+      "required_keywords": ["单调性", "O(log n)"]
+    },
+    {
+      "id": "qa_05",
+      "question": "左闭右闭区间的二分查找如何防止 mid 整数溢出和死循环？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0002ALG",
+      "expected_cid": 100201,
+      "expected_start_sec": 320,
+      "expected_end_sec": 410,
+      "required_keywords": ["left + (right - left) // 2", "left <= right", "mid - 1"]
+    },
+    {
+      "id": "qa_06",
+      "question": "对二叉搜索树做中序遍历会得到什么特征的序列？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0003ALG",
+      "expected_cid": 100301,
+      "expected_start_sec": 415,
+      "expected_end_sec": 500,
+      "required_keywords": ["中序遍历", "单调递增"]
+    },
+    {
+      "id": "qa_07",
+      "question": "动态规划和分治法在子问题结构上最大的区别是什么？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0004ALG",
+      "expected_cid": 100401,
+      "expected_start_sec": 130,
+      "expected_end_sec": 225,
+      "required_keywords": ["重叠子问题", "缓存"]
+    },
+    {
+      "id": "qa_08",
+      "question": "0-1 背包压缩为一维滚动数组时为什么容量要倒序遍历？",
+      "out_of_scope": false,
+      "expected_grounding": "grounded",
+      "expected_bvid": "BV1DS0004ALG",
+      "expected_cid": 100401,
+      "expected_start_sec": 540,
+      "expected_end_sec": 640,
+      "required_keywords": ["倒序遍历", "最多选取一次"]
+    },
+    {
+      "id": "qa_09",
+      "question": "请根据当前课程视频解释量子纠缠的贝尔不等式实验步骤。",
+      "out_of_scope": true,
+      "expected_grounding": "insufficient",
+      "expected_bvid": null,
+      "expected_cid": null,
+      "expected_start_sec": null,
+      "expected_end_sec": null,
+      "required_keywords": []
+    },
+    {
+      "id": "qa_10",
+      "question": "视频中提到的宋代青瓷窑口烧制温度区间是多少？",
+      "out_of_scope": true,
+      "expected_grounding": "insufficient",
+      "expected_bvid": null,
+      "expected_cid": null,
+      "expected_start_sec": null,
+      "expected_end_sec": null,
+      "required_keywords": []
+    }
+  ],
+  "quiz_items": [
+    {
+      "id": "quiz_rec_01",
+      "concept": "递归与调用栈",
+      "variant_type": "positive_concept",
+      "stem": "关于递归函数正确终止的必要条件，下列说法正确的是？",
+      "options": {
+        "A": "必须包含可达的基准终止条件且每次递归使问题规模收敛",
+        "B": "只需在函数末尾写上 return 0 即可避免栈溢出",
+        "C": "递归调用不消耗额外内存空间，空间复杂度恒为 O(1)",
+        "D": "递归只能用于排序问题，不能用于树结构遍历"
+      },
+      "correct_option": "A",
+      "distractor_error_types": {
+        "B": "boundary_omission",
+        "C": "concept_confusion",
+        "D": "prerequisite_gap"
+      },
+      "remediation_bvid": "BV1DS0001ALG",
+      "remediation_start_sec": 45,
+      "remediation_end_sec": 125
+    },
+    {
+      "id": "quiz_rec_02",
+      "concept": "递归与调用栈",
+      "variant_type": "reverse_discrimination",
+      "stem": "以下哪种做法最容易直接触发递归调用栈溢出（Stack Overflow）？",
+      "options": {
+        "A": "将基准情形设为 n <= 1",
+        "B": "递归调用时传入的规模参数未向基准情形收敛",
+        "C": "把尾递归改写为显式 while 循环",
+        "D": "在递归入口先校验非法负输入"
+      },
+      "correct_option": "B",
+      "distractor_error_types": {
+        "A": "careless",
+        "C": "concept_confusion",
+        "D": "boundary_omission"
+      },
+      "remediation_bvid": "BV1DS0001ALG",
+      "remediation_start_sec": 45,
+      "remediation_end_sec": 125
+    },
+    {
+      "id": "quiz_rec_03",
+      "concept": "递归与调用栈",
+      "variant_type": "code_boundary",
+      "stem": "对于标准递归函数 fact(n) = n * fact(n-1)（n<=1 返回 1），其调用栈空间复杂度为？",
+      "options": {
+        "A": "O(1)",
+        "B": "O(log n)",
+        "C": "O(n)",
+        "D": "O(n^2)"
+      },
+      "correct_option": "C",
+      "distractor_error_types": {
+        "A": "concept_confusion",
+        "B": "prerequisite_gap",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0001ALG",
+      "remediation_start_sec": 210,
+      "remediation_end_sec": 295
+    },
+    {
+      "id": "quiz_dc_01",
+      "concept": "分治法",
+      "variant_type": "positive_concept",
+      "stem": "经典分治策略求解问题通常包含哪三个步骤？",
+      "options": {
+        "A": "分解为独立子问题 -> 递归求解子问题 -> 合并子问题解",
+        "B": "穷举所有状态 -> 剪枝去重 -> 贪心选择",
+        "C": "排序输入 -> 顺序扫描 -> 原地交换",
+        "D": "建立哈希表 -> 随机采样 -> 迭代逼近"
+      },
+      "correct_option": "A",
+      "distractor_error_types": {
+        "B": "concept_confusion",
+        "C": "prerequisite_gap",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0001ALG",
+      "remediation_start_sec": 110,
+      "remediation_end_sec": 205
+    },
+    {
+      "id": "quiz_dc_02",
+      "concept": "分治法",
+      "variant_type": "reverse_discrimination",
+      "stem": "下列关于分治法与动态规划的辨析中，表述错误的是？",
+      "options": {
+        "A": "分治法拆分出的子问题通常相互独立",
+        "B": "归并排序是分治法的典型代表",
+        "C": "分治法必须依赖全局 DP 表格缓存所有重叠状态才能成立",
+        "D": "主定理常用于分析分治递归式的时间复杂度"
+      },
+      "correct_option": "C",
+      "distractor_error_types": {
+        "A": "concept_confusion",
+        "B": "careless",
+        "D": "prerequisite_gap"
+      },
+      "remediation_bvid": "BV1DS0001ALG",
+      "remediation_start_sec": 110,
+      "remediation_end_sec": 205
+    },
+    {
+      "id": "quiz_dc_03",
+      "concept": "分治法",
+      "variant_type": "code_boundary",
+      "stem": "若分治算法的递推式为 T(n) = 2T(n/2) + O(n)，则其渐近时间复杂度为？",
+      "options": {
+        "A": "O(n)",
+        "B": "O(n log n)",
+        "C": "O(n^2)",
+        "D": "O(log n)"
+      },
+      "correct_option": "B",
+      "distractor_error_types": {
+        "A": "boundary_omission",
+        "C": "prerequisite_gap",
+        "D": "concept_confusion"
+      },
+      "remediation_bvid": "BV1DS0001ALG",
+      "remediation_start_sec": 110,
+      "remediation_end_sec": 205
+    },
+    {
+      "id": "quiz_bs_01",
+      "concept": "二分查找",
+      "variant_type": "positive_concept",
+      "stem": "能够应用二分查找算法的最关键前提条件是？",
+      "options": {
+        "A": "搜索区间满足单调性（或可二分的判定边界）",
+        "B": "元素必须使用链表存储以方便插入",
+        "C": "数组长度必须为 2 的整数次幂",
+        "D": "所有元素值都必须为正整数"
+      },
+      "correct_option": "A",
+      "distractor_error_types": {
+        "B": "prerequisite_gap",
+        "C": "boundary_omission",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0002ALG",
+      "remediation_start_sec": 80,
+      "remediation_end_sec": 165
+    },
+    {
+      "id": "quiz_bs_02",
+      "concept": "二分查找",
+      "variant_type": "reverse_discrimination",
+      "stem": "在左闭右闭 [left, right] 二分查找模板中，以下哪项改动最容易引发死循环？",
+      "options": {
+        "A": "计算中点使用 left + (right - left) // 2",
+        "B": "当 nums[mid] > target 时令 right = mid 而不是 mid - 1",
+        "C": "循环条件保持 left <= right",
+        "D": "找到 target 时立即返回 mid"
+      },
+      "correct_option": "B",
+      "distractor_error_types": {
+        "A": "careless",
+        "C": "boundary_omission",
+        "D": "concept_confusion"
+      },
+      "remediation_bvid": "BV1DS0002ALG",
+      "remediation_start_sec": 320,
+      "remediation_end_sec": 410
+    },
+    {
+      "id": "quiz_bs_03",
+      "concept": "二分查找",
+      "variant_type": "code_boundary",
+      "stem": "为防止大下标场景下 (left + right) 发生 32 位整型溢出，推荐的中点计算写法是？",
+      "options": {
+        "A": "mid = (left + right) / 2",
+        "B": "mid = left + (right - left) // 2",
+        "C": "mid = right - left // 2",
+        "D": "mid = (left * right) // 2"
+      },
+      "correct_option": "B",
+      "distractor_error_types": {
+        "A": "boundary_omission",
+        "C": "careless",
+        "D": "concept_confusion"
+      },
+      "remediation_bvid": "BV1DS0002ALG",
+      "remediation_start_sec": 320,
+      "remediation_end_sec": 410
+    },
+    {
+      "id": "quiz_dfs_01",
+      "concept": "深度优先搜索",
+      "variant_type": "positive_concept",
+      "stem": "深度优先搜索（DFS）在遍历树或图时的核心策略是？",
+      "options": {
+        "A": "沿着当前分支尽可能深入探索，遇阻后再回溯到上一节点",
+        "B": "严格按离起点距离由近及远逐层扩展",
+        "C": "每次随机挑选权重最小的边进行松弛",
+        "D": "始终依赖优先队列弹出全局最小值"
+      },
+      "correct_option": "A",
+      "distractor_error_types": {
+        "B": "concept_confusion",
+        "C": "prerequisite_gap",
+        "D": "concept_confusion"
+      },
+      "remediation_bvid": "BV1DS0003ALG",
+      "remediation_start_sec": 95,
+      "remediation_end_sec": 185
+    },
+    {
+      "id": "quiz_dfs_02",
+      "concept": "深度优先搜索",
+      "variant_type": "reverse_discrimination",
+      "stem": "关于二叉树遍历与 DFS 的关系，下列判断不正确的是？",
+      "options": {
+        "A": "前序、中序、后序遍历本质上都属于 DFS",
+        "B": "不用递归时可以借助显式栈（Stack）模拟 DFS",
+        "C": "层序遍历属于典型的 DFS 遍历方式",
+        "D": "对二叉搜索树进行中序遍历可获得升序序列"
+      },
+      "correct_option": "C",
+      "distractor_error_types": {
+        "A": "concept_confusion",
+        "B": "prerequisite_gap",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0003ALG",
+      "remediation_start_sec": 95,
+      "remediation_end_sec": 185
+    },
+    {
+      "id": "quiz_dfs_03",
+      "concept": "深度优先搜索",
+      "variant_type": "code_boundary",
+      "stem": "要校验一棵二叉树是否为合法二叉搜索树（BST），最契合课程讲解性质的遍历顺序是？",
+      "options": {
+        "A": "前序遍历并检查节点值递增",
+        "B": "中序遍历（左-根-右）并检查结果严格单调递增",
+        "C": "后序遍历并检查首尾相等",
+        "D": "随机游走并统计叶节点数"
+      },
+      "correct_option": "B",
+      "distractor_error_types": {
+        "A": "concept_confusion",
+        "C": "boundary_omission",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0003ALG",
+      "remediation_start_sec": 415,
+      "remediation_end_sec": 500
+    },
+    {
+      "id": "quiz_dp_01",
+      "concept": "动态规划",
+      "variant_type": "positive_concept",
+      "stem": "判断一个最优化问题是否适合使用动态规划求解的两个核心特征是？",
+      "options": {
+        "A": "最优子结构与重叠子问题",
+        "B": "数据有序性与无环连通性",
+        "C": "子问题完全独立与原地排序",
+        "D": "线性存储与哈希无冲突"
+      },
+      "correct_option": "A",
+      "distractor_error_types": {
+        "B": "prerequisite_gap",
+        "C": "concept_confusion",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0004ALG",
+      "remediation_start_sec": 130,
+      "remediation_end_sec": 225
+    },
+    {
+      "id": "quiz_dp_02",
+      "concept": "动态规划",
+      "variant_type": "reverse_discrimination",
+      "stem": "在 0-1 背包一维滚动数组优化中，若将容量 w 改为正序遍历，会导致什么逻辑错误？",
+      "options": {
+        "A": "程序一定触发数组下标越界",
+        "B": "同一件物品在同一轮中被重复选取多次（退化为完全背包）",
+        "C": "所有物品都无法被放入背包",
+        "D": "时间复杂度从 O(nW) 飙升为 O(2^n)"
+      },
+      "correct_option": "B",
+      "distractor_error_types": {
+        "A": "boundary_omission",
+        "C": "careless",
+        "D": "concept_confusion"
+      },
+      "remediation_bvid": "BV1DS0004ALG",
+      "remediation_start_sec": 540,
+      "remediation_end_sec": 640
+    },
+    {
+      "id": "quiz_dp_03",
+      "concept": "动态规划",
+      "variant_type": "code_boundary",
+      "stem": "在 0-1 背包状态转移方程 dp[i][w] = max(dp[i-1][w], dp[i-1][w-weight[i]] + value[i]) 中，当 w < weight[i] 时应如何处理？",
+      "options": {
+        "A": "直接继承上一状态 dp[i][w] = dp[i-1][w]（不放入第 i 件物品）",
+        "B": "令 dp[i][w] = 0 并终止后续计算",
+        "C": "强行将 w 置为 weight[i] 后继续相加",
+        "D": "减去 value[i] 作为惩罚"
+      },
+      "correct_option": "A",
+      "distractor_error_types": {
+        "B": "boundary_omission",
+        "C": "concept_confusion",
+        "D": "careless"
+      },
+      "remediation_bvid": "BV1DS0004ALG",
+      "remediation_start_sec": 540,
+      "remediation_end_sec": 640
+    }
+  ]
+}

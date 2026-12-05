@@ -1,7 +1,5 @@
 """
-BiliMind 知识树学习导航系统
-
-统一搜索路由 — 关键词 + 语义 + 图谱三路混合
+知析 ZhiXi — 统一搜索路由（关键词 + 语义 + 图谱三路混合，严格多租户隔离 T02.2）
 """
 from typing import Optional
 from fastapi import APIRouter, Query, Depends
@@ -12,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models import KnowledgeNode, Segment, VideoCache, NodeSegmentLink
 from app.services.rag import RAGService
-from app.utils import resolve_owner_mid as _resolve_owner_mid
+from app.utils import require_owner_mid
 
 router = APIRouter(prefix="/search", tags=["搜索"])
 
@@ -24,6 +22,8 @@ def _get_rag() -> RAGService:
     if _rag_service is None:
         _rag_service = RAGService()
     return _rag_service
+
+
 @router.get("")
 async def unified_search(
     q: str = Query(..., min_length=1, description="搜索关键词"),
@@ -40,6 +40,7 @@ async def unified_search(
     type=videos: 只搜视频
     type=segments: 只搜片段（语义检索）
     """
+    owner_mid = await require_owner_mid(db, session_id)
     results = {
         "query": q,
         "type": type,
@@ -49,13 +50,13 @@ async def unified_search(
     }
 
     if type in ("all", "nodes"):
-        results["nodes"] = await _search_nodes(q, limit, db, session_id=session_id)
+        results["nodes"] = await _search_nodes(q, limit, db, owner_mid=owner_mid)
 
     if type in ("all", "videos"):
-        results["videos"] = await _search_videos(q, limit, db, session_id=session_id)
+        results["videos"] = await _search_videos(q, limit, db, owner_mid=owner_mid)
 
     if type in ("all", "segments"):
-        results["segments"] = await _search_segments(q, min(limit, 10), db, session_id=session_id)
+        results["segments"] = await _search_segments(q, min(limit, 10), db, owner_mid=owner_mid)
 
     return results
 
@@ -68,7 +69,8 @@ async def search_nodes(
     db: AsyncSession = Depends(get_db),
 ):
     """搜索知识节点"""
-    return await _search_nodes(q, limit, db, session_id=session_id)
+    owner_mid = await require_owner_mid(db, session_id)
+    return await _search_nodes(q, limit, db, owner_mid=owner_mid)
 
 
 @router.get("/videos")
@@ -79,7 +81,8 @@ async def search_videos(
     db: AsyncSession = Depends(get_db),
 ):
     """搜索视频"""
-    return await _search_videos(q, limit, db, session_id=session_id)
+    owner_mid = await require_owner_mid(db, session_id)
+    return await _search_videos(q, limit, db, owner_mid=owner_mid)
 
 
 @router.get("/segments")
@@ -90,61 +93,46 @@ async def search_segments(
     db: AsyncSession = Depends(get_db),
 ):
     """搜索片段（语义检索）"""
-    return await _search_segments(q, limit, db, session_id=session_id)
+    owner_mid = await require_owner_mid(db, session_id)
+    return await _search_segments(q, limit, db, owner_mid=owner_mid)
 
 
 # ==================== 搜索实现 ====================
 
-def _is_shared_session(session_id: Optional[str]) -> bool:
-    """演示用户或未登录用户共享全部数据"""
-    if not session_id:
-        return True
-    if session_id.startswith("demo_"):
-        return True
-    return False
-
-
-async def _search_nodes(q: str, limit: int, db: AsyncSession, session_id: Optional[str] = None) -> list[dict]:
-    """关键词搜索知识节点 + 图谱名称匹配（结果按 normalized_name 去重）"""
-    # SQLite LIKE 搜索
+async def _search_nodes(q: str, limit: int, db: AsyncSession, owner_mid: int) -> list[dict]:
+    """关键词搜索知识节点（严格按 owner_mid 隔离，结果按 normalized_name 去重）"""
     pattern = f"%{q}%"
     query = (
         select(KnowledgeNode)
         .where(
+            KnowledgeNode.owner_mid == owner_mid,
             KnowledgeNode.review_status != "rejected",
             or_(
                 KnowledgeNode.name.ilike(pattern),
                 KnowledgeNode.normalized_name.ilike(pattern),
                 KnowledgeNode.definition.ilike(pattern),
-            )
+            ),
         )
         .order_by(KnowledgeNode.source_count.desc())
-        .limit(limit * 3)  # 扩大初始抓取量，去重后再截断
+        .limit(limit * 3)
     )
-    # 演示/未登录用户查看全部共享数据，已登录真实用户按 owner_mid 隔离
-    owner_mid = await _resolve_owner_mid(db, session_id)
-    if owner_mid is not None:
-        query = query.where(KnowledgeNode.owner_mid == owner_mid)
     result = await db.execute(query)
     nodes = result.scalars().all()
 
-    # 按 normalized_name 去重：同名节点保留 source_count 最高的
     seen_names: dict[str, KnowledgeNode] = {}
     for n in nodes:
         key = (n.normalized_name or n.name).strip().lower()
-        if key not in seen_names or n.source_count > (seen_names[key].source_count or 0):
+        if key not in seen_names or (n.source_count or 0) > (seen_names[key].source_count or 0):
             seen_names[key] = n
 
-    # 按 source_count 排序，截断到 limit
     deduped = sorted(seen_names.values(), key=lambda n: n.source_count or 0, reverse=True)[:limit]
 
     items = []
     for n in deduped:
         count_query = select(func.count(func.distinct(NodeSegmentLink.video_bvid))).where(
-            NodeSegmentLink.node_id == n.id
+            NodeSegmentLink.node_id == n.id,
+            NodeSegmentLink.owner_mid == owner_mid,
         )
-        if owner_mid is not None:
-            count_query = count_query.where(NodeSegmentLink.owner_mid == owner_mid)
         vid_count = await db.scalar(count_query)
         items.append({
             "id": n.id,
@@ -160,8 +148,8 @@ async def _search_nodes(q: str, limit: int, db: AsyncSession, session_id: Option
     return items
 
 
-async def _search_videos(q: str, limit: int, db: AsyncSession, session_id: Optional[str] = None) -> list[dict]:
-    """关键词搜索视频"""
+async def _search_videos(q: str, limit: int, db: AsyncSession, owner_mid: int) -> list[dict]:
+    """关键词搜索视频（严格按 owner_mid 隔离）"""
     pattern = f"%{q}%"
     query = (
         select(VideoCache)
@@ -170,27 +158,25 @@ async def _search_videos(q: str, limit: int, db: AsyncSession, session_id: Optio
                 VideoCache.title.ilike(pattern),
                 VideoCache.description.ilike(pattern),
                 VideoCache.owner_name.ilike(pattern),
-            )
+            ),
+            or_(
+                VideoCache.data_owner_mid == owner_mid,
+                VideoCache.bvid.in_(
+                    select(Segment.video_bvid).where(Segment.owner_mid == owner_mid)
+                ),
+            ),
         )
+        .limit(limit)
     )
-    owner_mid_v = await _resolve_owner_mid(db, session_id)
-    if owner_mid_v is not None:
-        query = query.where(
-            VideoCache.bvid.in_(
-                select(Segment.video_bvid).where(Segment.owner_mid == owner_mid_v)
-            )
-        )
-    query = query.limit(limit)
     result = await db.execute(query)
     videos = result.scalars().all()
 
     items = []
     for v in videos:
         count_query = select(func.count(func.distinct(NodeSegmentLink.node_id))).where(
-            NodeSegmentLink.video_bvid == v.bvid
+            NodeSegmentLink.video_bvid == v.bvid,
+            NodeSegmentLink.owner_mid == owner_mid,
         )
-        if owner_mid_v is not None:
-            count_query = count_query.where(NodeSegmentLink.owner_mid == owner_mid_v)
         kn_count = await db.scalar(count_query)
         items.append({
             "bvid": v.bvid,
@@ -206,11 +192,11 @@ async def _search_videos(q: str, limit: int, db: AsyncSession, session_id: Optio
     return items
 
 
-async def _search_segments(q: str, limit: int, db: AsyncSession, session_id: Optional[str] = None) -> list[dict]:
-    """语义搜索片段（通过 ChromaDB 向量检索）"""
+async def _search_segments(q: str, limit: int, db: AsyncSession, owner_mid: int) -> list[dict]:
+    """语义搜索片段（通过 ChromaDB 向量检索，强制按 owner_mid 隔离）"""
     try:
         rag = _get_rag()
-        docs = rag.search(q, k=limit, session_id=session_id)
+        docs = rag.search(q, k=limit, owner_mid=owner_mid)
     except Exception as e:
         logger.warning(f"Semantic search failed: {e}")
         docs = []

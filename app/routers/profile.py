@@ -19,12 +19,13 @@ from pydantic import BaseModel
 
 from app.database import get_db
 from app.models import (
-    SRSRecord, GameScore, MemoryNode, KnowledgeNode,
-    Concept, UserCollection, FavoriteFolder, VideoCache,
+    SRSRecord, GameScore, MemoryNode, KnowledgeNode, KnowledgeEdge,
+    Concept, UserCollection, FavoriteFolder, VideoCache, QuestionAttempt,
 )
-from app.utils import resolve_owner_mid
+from app.utils import resolve_owner_mid, require_owner_mid
 
 router = APIRouter(prefix="/api/profile", tags=["学生画像"])
+diagnosis_router = APIRouter(prefix="/profile", tags=["学生画像诊断"])
 
 
 class ProfileDialogRequest(BaseModel):
@@ -440,3 +441,139 @@ async def get_evaluation_report(
             "knowledge_breadth": dimensions["breadth"]["detail"]["knowledge_nodes"],
         },
     }
+
+
+# ==================== OmniEdu 谨慎薄弱点归因诊断与手滑纠偏 (C07 / T15.1) ====================
+
+class DiagnosisFeedbackRequest(BaseModel):
+    session_id: str
+    action: str = "careless"  # careless: 只是手滑
+
+
+async def _compute_weakness_diagnosis(
+    db: AsyncSession,
+    owner_mid: int,
+) -> dict:
+    """多题聚合薄弱点归因（严格遵循 >=2 次未校准失误原则，单次偶发答错不乱扣帽子）"""
+    res = await db.execute(
+        select(QuestionAttempt)
+        .where(
+            QuestionAttempt.owner_mid == owner_mid,
+            QuestionAttempt.user_calibrated == False,  # noqa: E712
+            (QuestionAttempt.is_correct == False) | (QuestionAttempt.hint_level_used >= 2),  # noqa: E712
+        )
+        .order_by(QuestionAttempt.created_at.desc())
+        .limit(200)
+    )
+    attempts = res.scalars().all()
+    if not attempts:
+        return {"items": []}
+
+    grouped: dict[int, list[QuestionAttempt]] = {}
+    for att in attempts:
+        if att.node_id and att.node_id > 0:
+            grouped.setdefault(att.node_id, []).append(att)
+
+    items = []
+    for node_id, node_attempts in grouped.items():
+        if len(node_attempts) < 2:
+            continue
+
+        kn = (
+            await db.execute(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.id == node_id,
+                    KnowledgeNode.owner_mid == owner_mid,
+                )
+            )
+        ).scalar_one_or_none()
+        target_name = kn.name if kn else f"知识点 #{node_id}"
+
+        # 查找前置依赖节点
+        prereq_edge = (
+            await db.execute(
+                select(KnowledgeEdge)
+                .where(
+                    KnowledgeEdge.target_node_id == node_id,
+                    KnowledgeEdge.owner_mid == owner_mid,
+                    KnowledgeEdge.relation_type.in_(("prerequisite", "prerequisite_of")),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        prereq_id = prereq_edge.source_node_id if prereq_edge else None
+
+        error_counts: dict[str, int] = {}
+        for att in node_attempts:
+            et = att.error_type or ("concept_confusion" if not att.is_correct else "hint_dependency")
+            error_counts[et] = error_counts.get(et, 0) + 1
+        dominant_error = max(error_counts.items(), key=lambda x: x[1])[0]
+
+        items.append({
+            "diag_id": f"diag_{owner_mid}_{node_id}",
+            "target_node_id": node_id,
+            "target_node_name": target_name,
+            "prerequisite_node_id": prereq_id,
+            "dominant_error_type": dominant_error,
+            "error_count": len(node_attempts),
+            "summary": f"「{target_name}」近期累计出现 {len(node_attempts)} 次失误或高提示依赖，主要表现为 {dominant_error}，建议针对原片片段靶向补学。",
+            "user_calibrated": False,
+            "supporting_attempts": [
+                {
+                    "attempt_id": a.id,
+                    "challenge_id": a.challenge_id,
+                    "question_stem": a.question_stem,
+                    "selected_option": a.selected_option,
+                    "correct_option": a.correct_option,
+                    "hint_level_used": a.hint_level_used,
+                    "error_type": a.error_type,
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                }
+                for a in node_attempts[:10]
+            ],
+        })
+
+    items.sort(key=lambda x: x["error_count"], reverse=True)
+    return {"items": items}
+
+
+async def _calibrate_diagnosis_feedback(
+    db: AsyncSession,
+    owner_mid: int,
+    node_id: int,
+) -> dict:
+    res = await db.execute(
+        select(QuestionAttempt).where(
+            QuestionAttempt.owner_mid == owner_mid,
+            QuestionAttempt.node_id == node_id,
+            QuestionAttempt.user_calibrated == False,  # noqa: E712
+        )
+    )
+    rows = res.scalars().all()
+    for r in rows:
+        r.user_calibrated = True
+    await db.commit()
+    return {"node_id": node_id, "calibrated_attempts": len(rows), "user_calibrated": True}
+
+
+@diagnosis_router.get("/diagnosis")
+@router.get("/diagnosis")
+async def get_profile_diagnosis(
+    session_id: Optional[str] = Query(None, description="会话ID"),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取基于多题表现聚合的薄弱点归因诊断卡片（契约 C07 / T15.1）"""
+    owner_mid = await require_owner_mid(db, session_id)
+    return await _compute_weakness_diagnosis(db, owner_mid=owner_mid)
+
+
+@diagnosis_router.post("/diagnosis/{node_id}/feedback")
+@router.post("/diagnosis/{node_id}/feedback")
+async def submit_diagnosis_feedback(
+    node_id: int,
+    req: DiagnosisFeedbackRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """学习者点击“只是手滑”校准错题，即时消除误判诊断卡片（契约 C07 / T15.1）"""
+    owner_mid = await require_owner_mid(db, req.session_id)
+    return await _calibrate_diagnosis_feedback(db, owner_mid=owner_mid, node_id=node_id)

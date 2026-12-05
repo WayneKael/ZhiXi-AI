@@ -870,3 +870,63 @@ def _filter_children_by_difficulty(children: list[dict], lo: int, hi: int) -> li
             new_child["node_count"] = len(sub_children)
             result.append(new_child)
     return result
+
+
+
+# ==================== 4 类教学语义边与人工确认/剔除 (T10.1) ====================
+
+SEMANTIC_EDGE_TYPES = {"prerequisite", "explains", "applies_to", "contrasts_with"}
+_EDGE_TYPE_MAP = {
+    "prerequisite": "prerequisite",
+    "prerequisite_of": "prerequisite",
+    "explains": "explains",
+    "supports": "explains",
+    "applies_to": "applies_to",
+    "demonstrates": "applies_to",
+    "contrasts_with": "contrasts_with",
+    "comparison": "contrasts_with",
+}
+
+
+def normalize_semantic_edge_type(raw_type: str) -> str:
+    return _EDGE_TYPE_MAP.get((raw_type or "").strip().lower(), "explains")
+
+
+def edge_review_status_for_confidence(confidence: float) -> str:
+    return "pending" if float(confidence or 0.0) < 0.7 else "confirmed"
+
+
+@router.post("/edge/{edge_id}/review")
+async def review_edge(
+    edge_id: int,
+    action: str = Query(..., description="confirm 或 reject"),
+    session_id: Optional[str] = Query(None, description="会话ID，用于数据隔离"),
+    db: AsyncSession = Depends(get_db),
+):
+    """人工确认或剔除低置信度教学语义边 (T10.1)"""
+    if action not in ("confirm", "reject"):
+        raise HTTPException(status_code=400, detail="action 必须为 confirm 或 reject")
+
+    from app.models import KnowledgeEdge
+    from app.utils import require_owner_mid
+
+    owner_mid = await require_owner_mid(db, session_id)
+    res = await db.execute(
+        select(KnowledgeEdge).where(
+            KnowledgeEdge.id == edge_id,
+            KnowledgeEdge.owner_mid == owner_mid,
+        )
+    )
+    edge = res.scalar_one_or_none()
+    if edge is None:
+        raise HTTPException(status_code=404, detail="语义关系边不存在或无权访问")
+
+    edge.relation_type = normalize_semantic_edge_type(edge.relation_type)
+    edge.review_status = "confirmed" if action == "confirm" else "rejected"
+    await db.commit()
+    return {
+        "edge_id": edge.id,
+        "relation_type": edge.relation_type,
+        "review_status": edge.review_status,
+        "confidence": edge.confidence,
+    }

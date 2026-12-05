@@ -45,7 +45,8 @@ class MemoryStore:
     - 遗忘曲线自动衰减计算
     """
 
-    def __init__(self, graph_path: str = "./data/memory_graph.json"):
+    def __init__(self, graph_path: Optional[str] = None):
+        # T30.1: 运行期彻底去单文件 JSON 孤岛，以数据库 SQLAlchemy 表为唯一真源
         self.graph_path = graph_path
         self.graph = nx.DiGraph()
         self._lock = threading.Lock()
@@ -404,22 +405,20 @@ class MemoryStore:
             strong_count=stats["strong_count"],
         )
 
-    # ==================== 持久化缓存 ====================
+    # ==================== 持久化说明 (T30.1 去单文件 JSON 孤岛) ====================
 
     def save_json(self) -> None:
-        """保存图到 JSON 缓存"""
-        with self._lock:
-            data = nx.node_link_data(self.graph, edges="links")
-            import os
-            os.makedirs(os.path.dirname(self.graph_path) or ".", exist_ok=True)
-            with open(self.graph_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+        """已废弃：运行期不再写本地单文件 memory_graph.json，所有状态统一落库。"""
+        logger.debug("MemoryStore.save_json() is a no-op; SQLAlchemy DB is the single source of truth")
 
-    def load_json(self) -> bool:
-        """从 JSON 缓存加载图"""
+    def load_json(self, legacy_path: Optional[str] = None) -> bool:
+        """只读导入历史 JSON 的一次性兼容入口（运行期不自动依赖本地文件）。"""
+        target = legacy_path or self.graph_path
+        if not target:
+            return False
         with self._lock:
             try:
-                with open(self.graph_path, "r", encoding="utf-8") as f:
+                with open(target, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 self.graph = nx.node_link_graph(data, edges="links")
                 return True

@@ -130,6 +130,7 @@ def _sm2_algorithm(
     """
     SM-2 algorithm ported from supermemo npm package (github.com/VienDinhCom/supermemo)
     """
+    grade = max(0, min(5, int(grade)))
     if grade >= 3:
         if item_repetition == 0:
             next_interval = 1
@@ -164,7 +165,7 @@ async def record_review(
     quality: 0-5 (0=forgot, 5=perfect)
     Returns: updated record info + list of implicitly reviewed nodes
     """
-    quality = max(0, min(5, quality))
+    quality = max(0, min(5, int(quality)))
 
     # Get or create SRS record
     result = await db.execute(
@@ -234,7 +235,7 @@ async def record_review_basic(
     quality: int,
 ) -> dict:
     """Fallback SRS update without graph propagation."""
-    quality = max(0, min(5, quality))
+    quality = max(0, min(5, int(quality)))
     result = await db.execute(
         select(SRSRecord).where(
             SRSRecord.session_id == session_id,

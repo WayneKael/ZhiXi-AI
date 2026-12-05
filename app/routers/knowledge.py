@@ -463,12 +463,14 @@ async def _sync_folder(
                             cache.outline_json = content.outline
                             cache.is_processed = True
                             logger.info(f"[{bvid}] 已写入缓存: source={cache.content_source}")
+                owner_mid_val = await _resolve_owner_mid(db, session_id)
                 try:
-                    rag.delete_video(bvid, session_id=session_id)
+                    rag.delete_video(bvid, session_id=session_id, owner_mid=owner_mid_val)
                 except Exception as e:
                     logger.warning(f"删除旧向量失败 [{bvid}]: {e}")
-                chunks = rag.add_video_content(content, session_id=session_id)
-                logger.info(f"[{bvid}] 向量化完成，块数={chunks}")
+                if owner_mid_val is not None:
+                    chunks = rag.add_video_content(content, session_id=session_id, owner_mid=owner_mid_val)
+                    logger.info(f"[{bvid}] 向量化完成，块数={chunks}")
             else:
                 logger.info(f"[{bvid}] 内容未变化或无需升级，跳过向量化")
         except Exception as e:
@@ -1180,13 +1182,15 @@ async def import_url(
 
     # 写入 RAG 向量库
     rag = get_rag_service()
+    import_owner_mid = await _resolve_owner_mid(db, request.session_id)
     try:
-        rag.delete_video(source_id, session_id=request.session_id)
+        rag.delete_video(source_id, session_id=request.session_id, owner_mid=import_owner_mid)
     except Exception as e:
         logger.warning(f"[{source_id}] RAG 删除旧数据失败: {e}")
     try:
-        chunks = rag.add_video_content(content, session_id=request.session_id)
-        logger.info(f"[{source_id}] 向量化完成，块数={chunks}")
+        if import_owner_mid is not None:
+            chunks = rag.add_video_content(content, session_id=request.session_id, owner_mid=import_owner_mid)
+            logger.info(f"[{source_id}] 向量化完成，块数={chunks}")
     except Exception as e:
         logger.warning(f"[{source_id}] 向量化失败: {e}")
 

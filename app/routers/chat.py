@@ -659,10 +659,18 @@ async def _prepare_messages(request: ChatRequest, db: AsyncSession) -> tuple[lis
     if not related and not is_collection_intent:
         return _build_direct_messages(question), [], question
 
-    # 10) 向量检索
+    # 10) 向量检索（严格按 owner_mid 隔离）
     docs = []
     try:
-        docs = rag.search(question, k=5, bvids=bvids if bvids else None)
+        chat_owner_mid = await _resolve_owner_mid(db, request.session_id)
+        if chat_owner_mid is not None:
+            docs = rag.search(
+                question,
+                k=5,
+                bvids=bvids if bvids else None,
+                session_id=request.session_id,
+                owner_mid=chat_owner_mid,
+            )
     except Exception as e:
         logger.warning(f"向量检索失败: {e}")
     if docs:
@@ -938,13 +946,20 @@ async def ask_question_stream(request: ChatRequest, db: AsyncSession = Depends(g
         raise HTTPException(status_code=500, detail=f"流式问答失败: {str(e)}")
 
 @router.post("/search")
-async def search_videos(query: str, k: int = 5):
-    """搜索相关视频片段"""
+async def search_videos(
+    query: str,
+    k: int = 5,
+    session_id: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """搜索相关视频片段（强制多租户鉴权）"""
     if not query or not query.strip():
         raise HTTPException(status_code=400, detail="查询不能为空")
+    from app.utils import require_owner_mid
+    owner_mid = await require_owner_mid(db, session_id)
     try:
         rag = get_rag_service()
-        docs = rag.search(query, k=k)
+        docs = rag.search(query, k=k, session_id=session_id, owner_mid=owner_mid)
         results, seen_bvids = [], set()
         for doc in docs:
             bvid = doc.metadata.get("bvid", "")

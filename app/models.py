@@ -3,7 +3,7 @@ BiliMind 知识树学习导航系统
 
 数据模型定义
 """
-from sqlalchemy import Column, Integer, Float, String, Text, DateTime, Boolean, JSON, ForeignKey
+from sqlalchemy import Column, Integer, Float, String, Text, DateTime, Boolean, JSON, ForeignKey, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
@@ -148,6 +148,10 @@ class Segment(Base):
     cleaned_text = Column(Text, nullable=True)
     summary = Column(Text, nullable=True)
     source_type = Column(String(20), nullable=True)  # subtitle / asr / basic
+    modality_type = Column(String(32), default='subtitle', index=True)  # subtitle / asr / ocr_frame / slide_doc (T08.1)
+    frame_url = Column(String(512), nullable=True)  # 关键帧 OBS 对象键或受控路径
+    ocr_confidence = Column(Float, nullable=True)   # OCR 识别置信度
+    compiler_version = Column(String(32), default='v2.1-strict')
     confidence = Column(Float, default=1.0)
     extraction_status = Column(String(20), default='pending')  # pending/done/failed
     session_id = Column(String(64), index=True, nullable=True)  # 用户隔离(废弃)
@@ -179,15 +183,16 @@ class KnowledgeNode(Base):
 
 
 class KnowledgeEdge(Base):
-    """知识关系表"""
+    """知识关系表（收敛 4 类教学语义边 + 低置信度人工确认 T10.1）"""
     __tablename__ = 'knowledge_edges'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     source_node_id = Column(Integer, index=True, nullable=False)
     target_node_id = Column(Integer, index=True, nullable=False)
-    relation_type = Column(String(30), nullable=False)   # prerequisite_of/part_of/related_to/explains/supports/mentions
+    relation_type = Column(String(30), nullable=False)   # prerequisite / explains / applies_to / contrasts_with (兼容旧值)
     weight = Column(Float, default=1.0)
     confidence = Column(Float, default=0.5)
+    review_status = Column(String(20), default='confirmed', index=True)  # confirmed / pending / rejected
     evidence_segment_id = Column(Integer, nullable=True)
     evidence_video_bvid = Column(String(20), nullable=True)
     session_id = Column(String(64), index=True, nullable=True)  # 用户隔离(废弃)
@@ -499,19 +504,22 @@ class ChatResponse(BaseModel):
 # ==================== 对话历史 (Issue #4) ====================
 
 class Conversation(Base):
-    """对话会话表"""
+    """对话会话表（统一承载 chat / evidence / agent 三端问答历史 T29.1）"""
     __tablename__ = 'conversations'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     session_id = Column(String(64), index=True, nullable=False)
     owner_mid = Column(Integer, index=True, nullable=True)
+    source_type = Column(String(32), default='bilibili', nullable=True)
+    source_id = Column(String(64), index=True, nullable=True)
+    page_cid = Column(Integer, nullable=True)
     title = Column(String(200), nullable=True)  # 自动从第一个问题生成
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class ChatMessage(Base):
-    """对话消息表"""
+    """对话消息表（含证据级问答 grounding_status 与 evidence_json T29.1）"""
     __tablename__ = 'chat_messages'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -521,7 +529,87 @@ class ChatMessage(Base):
     role = Column(String(10), nullable=False)  # 'user' or 'assistant'
     content = Column(Text, nullable=False)
     sources_json = Column(JSON, nullable=True)  # 来源视频引用
+    grounding_status = Column(String(32), nullable=True)  # grounded / partial_supplement / insufficient
+    evidence_json = Column(JSON, nullable=True)  # 证据级问答结构化引用数组
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CompileJob(Base):
+    """持久化编译任务状态表（消灭进程内存字典 compile_tasks T29.2/T29.3）"""
+    __tablename__ = 'compile_jobs'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), unique=True, index=True, nullable=False)
+    owner_mid = Column(Integer, index=True, nullable=False)
+    session_id = Column(String(64), index=True, nullable=True)
+    source_type = Column(String(32), default='bilibili', nullable=False)
+    source_id = Column(String(64), index=True, nullable=False)
+    page_cid = Column(Integer, nullable=True)
+    stage = Column(String(32), default='queued', nullable=False)
+    status = Column(String(20), default='running', nullable=False)
+    progress = Column(Float, default=0.0, nullable=False)
+    message = Column(Text, default='', nullable=False)
+    error_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, index=True)
+
+
+class LearningProgress(Base):
+    """多平台音视频/文档学习断点持久化表（契约 C10 T29.2）"""
+    __tablename__ = 'learning_progress'
+    __table_args__ = (
+        UniqueConstraint(
+            'owner_mid', 'source_type', 'source_id', 'page_cid',
+            name='uq_learning_progress_owner_media',
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_mid = Column(Integer, index=True, nullable=False)
+    source_type = Column(String(32), default='bilibili', nullable=False)
+    source_id = Column(String(64), index=True, nullable=False)
+    page_cid = Column(Integer, default=0, nullable=False)
+    last_position_sec = Column(Float, default=0.0, nullable=False)
+    duration_sec = Column(Float, nullable=True)
+    progress_pct = Column(Float, default=0.0, nullable=False)
+    client_updated_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, index=True)
+
+
+class UserPreference(Base):
+    """跨端同步用户偏好表（主题/书包仓鼠 Buddy 免打扰开关 T29.2）"""
+    __tablename__ = 'user_preferences'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_mid = Column(Integer, unique=True, index=True, nullable=False)
+    theme_mode = Column(String(20), default='light', nullable=False)
+    buddy_skin = Column(String(32), default='hamster', nullable=False)
+    buddy_muted = Column(Boolean, default=False, nullable=False)
+    buddy_minimized = Column(Boolean, default=False, nullable=False)
+    dnd_enabled = Column(Boolean, default=False, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, index=True)
+
+
+class QuestionAttempt(Base):
+    """OmniEdu 逐题作答与干扰项错因归因流水表 (T13.1)"""
+    __tablename__ = 'question_attempts'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_mid = Column(Integer, index=True, nullable=False)
+    session_id = Column(String(64), index=True, nullable=False)
+    challenge_id = Column(String(64), index=True, nullable=False)
+    node_id = Column(Integer, index=True, nullable=False)
+    question_stem = Column(Text, nullable=False)
+    options_json = Column(JSON, nullable=True)
+    selected_option = Column(String(16), nullable=False)
+    correct_option = Column(String(16), nullable=False)
+    is_correct = Column(Boolean, default=False, nullable=False)
+    duration_ms = Column(Integer, nullable=True)
+    hint_level_used = Column(Integer, default=0, nullable=False)
+    error_type = Column(String(32), nullable=True, index=True)  # prerequisite_gap | concept_confusion | boundary_omission | careless
+    remediation_segment_id = Column(Integer, nullable=True)
+    user_calibrated = Column(Boolean, default=False, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 class ConversationResponse(BaseModel):

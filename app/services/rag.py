@@ -145,16 +145,21 @@ class RAGService:
             ("human", "{content}")
         ])
     
-    def add_video_content(self, video: VideoContent, session_id: Optional[str] = None) -> int:
+    def add_video_content(
+        self,
+        video: VideoContent,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ) -> int:
         """
-        添加单个视频内容到向量库
-
-        Args:
-            video: VideoContent 对象
-
-        Returns:
-            添加的文档块数量
+        添加单个视频内容到向量库（强制写入 owner_mid 以保障多租户隔离）
         """
+        if owner_mid is None:
+            owner_mid = getattr(video, "owner_mid", None)
+        if owner_mid is None:
+            raise ValueError("owner_mid is required when adding video content to vector store")
+        owner_mid_int = int(owner_mid)
+
         # 构建完整内容（正文不带标题，避免标题相似度主导召回）
         title = video.title or "未知标题"
         effective_session_id = session_id or getattr(video, "session_id", None) or ""
@@ -208,6 +213,7 @@ class RAGService:
                     "chunk_index": i,
                     "url": f"https://www.bilibili.com/video/{video.bvid}",
                     "session_id": effective_session_id,
+                    "owner_mid": owner_mid_int,
                 }
             )
             documents.append(doc)
@@ -224,16 +230,15 @@ class RAGService:
         
         return len(documents)
     
-    def add_videos_batch(self, videos: List[VideoContent], progress_callback=None, session_id: Optional[str] = None) -> dict:
+    def add_videos_batch(
+        self,
+        videos: List[VideoContent],
+        progress_callback=None,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ) -> dict:
         """
         批量添加视频到向量库
-        
-        Args:
-            videos: VideoContent 列表
-            progress_callback: 进度回调 callback(current, total, title)
-            
-        Returns:
-            {"success": 成功数, "failed": 失败数, "chunks": 总块数}
         """
         success = 0
         failed = 0
@@ -241,7 +246,7 @@ class RAGService:
         
         for i, video in enumerate(videos):
             try:
-                chunks = self.add_video_content(video, session_id=session_id)
+                chunks = self.add_video_content(video, session_id=session_id, owner_mid=owner_mid)
                 total_chunks += chunks
                 success += 1
                 
@@ -258,10 +263,20 @@ class RAGService:
             "chunks": total_chunks
         }
     
-    def search(self, query: str, k: int = 5, bvids: Optional[List[str]] = None, rerank: bool = True, session_id: Optional[str] = None) -> List[Document]:
+    def search(
+        self,
+        query: str,
+        k: int = 5,
+        bvids: Optional[List[str]] = None,
+        rerank: bool = True,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ) -> List[Document]:
         """
-        检索相关内容，可选 LLM re-ranking
+        检索相关内容（强制要求 owner_mid: int 进行多租户过滤，禁止全库无过滤召回）
         """
+        if owner_mid is None:
+            raise ValueError("owner_mid is required for RAGService.search to prevent cross-tenant leakage")
         if not query or not query.strip():
             logger.warning("检索查询为空")
             return []
@@ -270,19 +285,13 @@ class RAGService:
             # 多召回用于 re-ranking
             fetch_k = k * 3 if rerank else k
 
-            # Build filter
-            filter_dict = {}
-            if bvids and session_id:
-                filter_dict = {"$and": [{"bvid": {"$in": bvids}}, {"session_id": session_id}]}
-            elif bvids:
-                filter_dict = {"bvid": {"$in": bvids}}
-            elif session_id:
-                filter_dict = {"session_id": session_id}
+            # Build strict tenant-isolated ChromaDB filter
+            conditions: list[dict] = [{"owner_mid": int(owner_mid)}]
+            if bvids:
+                conditions.append({"bvid": {"$in": bvids}})
+            filter_dict = conditions[0] if len(conditions) == 1 else {"$and": conditions}
 
-            if filter_dict:
-                docs = self.vectorstore.similarity_search(query, k=fetch_k, filter=filter_dict)
-            else:
-                docs = self.vectorstore.similarity_search(query, k=fetch_k)
+            docs = self.vectorstore.similarity_search(query, k=fetch_k, filter=filter_dict)
 
             logger.info(f"检索完成：query='{query}'，召回={len(docs)}")
             for idx, doc in enumerate(docs):
@@ -393,30 +402,32 @@ class RAGService:
                 "sources": []
             }
 
-    async def answer_question(self, question: str, k: int = 5, bvids: Optional[List[str]] = None, session_id: Optional[str] = None) -> dict:
+    async def answer_question(
+        self,
+        question: str,
+        k: int = 5,
+        bvids: Optional[List[str]] = None,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ) -> dict:
         """
-        回答问题
-        
-        Args:
-            question: 用户问题
-            k: 检索文档数量
-            bvids: 可选，限制在这些视频范围内搜索
-            
-        Returns:
-            {
-                "answer": 回答内容,
-                "sources": 来源视频列表
-            }
+        回答问题（强制要求 owner_mid 进行多租户隔离）
         """
         # 先检查向量库是否有内容
-        stats = self.get_collection_stats(session_id=session_id)
+        stats = self.get_collection_stats(session_id=session_id, owner_mid=owner_mid)
         if stats["total_chunks"] == 0:
             # 知识库为空时，使用 fallback 让 AI 自然回复
             return await self._fallback_answer(question, "知识库目前还没有内容")
         
         # 检索相关文档
         try:
-            docs = self.search(question, k=k, bvids=bvids if bvids else None, session_id=session_id)
+            docs = self.search(
+                question,
+                k=k,
+                bvids=bvids if bvids else None,
+                session_id=session_id,
+                owner_mid=owner_mid,
+            )
         except Exception as e:
             logger.error(f"检索失败: {e}")
             return await self._fallback_answer(question, f"检索时遇到问题")
@@ -508,30 +519,33 @@ class RAGService:
         
         return await chain.ainvoke(content)
     
-    def get_collection_stats(self, session_id: Optional[str] = None) -> dict:
+    def get_collection_stats(
+        self,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ) -> dict:
         """获取向量库统计信息"""
         try:
             collection = self.vectorstore._collection
-            if session_id:
-                result = collection.get(where={"session_id": session_id}, include=["metadatas"])
+            where = None
+            if owner_mid is not None:
+                where = {"owner_mid": int(owner_mid)}
+            elif session_id:
+                where = {"session_id": session_id}
+
+            if where is not None:
+                result = collection.get(where=where, include=["metadatas"])
                 metadatas = result.get("metadatas", []) if result else []
                 count = len(metadatas)
             else:
                 count = collection.count()
+                result = collection.get(include=["metadatas"])
+                metadatas = (result or {}).get("metadatas", [])
 
-            # 获取唯一视频数（兼容不同 ChromaDB 版本）
             bvids = set()
-            try:
-                if session_id:
-                    result = collection.get(where={"session_id": session_id}, include=["metadatas"])
-                else:
-                    result = collection.get(include=["metadatas"])
-                for meta in (result or {}).get("metadatas", []):
-                    if meta and "bvid" in meta:
-                        bvids.add(meta["bvid"])
-            except Exception:
-                # ChromaDB 版本兼容：如果 get() 失败，只返回 count
-                pass
+            for meta in metadatas:
+                if meta and "bvid" in meta:
+                    bvids.add(meta["bvid"])
 
             return {
                 "total_chunks": count,
@@ -546,30 +560,43 @@ class RAGService:
                 "collection_name": self.collection_name
             }
 
-    def clear_collection(self, session_id: Optional[str] = None):
+    def clear_collection(
+        self,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ):
         """清空向量库"""
         try:
-            where = {"session_id": session_id} if session_id else {}
+            if owner_mid is not None:
+                where = {"owner_mid": int(owner_mid)}
+            elif session_id:
+                where = {"session_id": session_id}
+            else:
+                where = {}
             self.vectorstore._collection.delete(where=where)
-            logger.info(f"已清空向量库: {self.collection_name}, session={session_id or 'ALL'}")
+            logger.info(f"已清空向量库: {self.collection_name}, owner_mid={owner_mid}, session={session_id or 'ALL'}")
         except Exception as e:
             logger.error(f"清空向量库失败: {e}")
             raise
     
-    def delete_video(self, bvid: str, session_id: Optional[str] = None):
+    def delete_video(
+        self,
+        bvid: str,
+        session_id: Optional[str] = None,
+        owner_mid: Optional[int] = None,
+    ):
         """
-        删除指定视频的所有文档块
-        
-        Args:
-            bvid: 视频 BV 号
+        删除指定视频的所有文档块（优先按 owner_mid 隔离）
         """
         try:
-            if session_id:
+            if owner_mid is not None:
+                where = {"$and": [{"bvid": bvid}, {"owner_mid": int(owner_mid)}]}
+            elif session_id:
                 where = {"$and": [{"bvid": bvid}, {"session_id": session_id}]}
             else:
                 where = {"bvid": bvid}
             self.vectorstore._collection.delete(where=where)
-            logger.info(f"已删除视频: {bvid}, session={session_id or 'ALL'}")
+            logger.info(f"已删除视频: {bvid}, owner_mid={owner_mid}, session={session_id or 'ALL'}")
         except Exception as e:
             logger.error(f"删除视频失败 [{bvid}]: {e}")
             raise

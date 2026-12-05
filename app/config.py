@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     """应用配置"""
 
     # LLM Provider 选择
-    llm_provider: str = Field(default="dashscope", env="LLM_PROVIDER")  # dashscope | spark
+    llm_provider: str = Field(default="dashscope", env="LLM_PROVIDER")  # dashscope | spark | maas
 
     # DashScope / OpenAI 兼容 LLM 配置
     openai_api_key: str = Field(
@@ -31,6 +31,27 @@ class Settings(BaseSettings):
         env="SPARK_BASE_URL"
     )
     spark_model: str = Field(default="spark-x", env="SPARK_MODEL")      # spark-x / 4.0Ultra
+
+    # 华为云 ModelArts Studio (MaaS) 配置
+    huawei_maas_api_key: str = Field(default="", env="HUAWEI_MAAS_API_KEY")
+    huawei_maas_base_url: str = Field(default="", env="HUAWEI_MAAS_BASE_URL")
+    huawei_maas_model: str = Field(default="", env="HUAWEI_MAAS_MODEL")
+
+    # 华为云 DCS Redis / OBS / OCR / SIS / 小艺云 A2A 配置
+    redis_url: str = Field(default="", env="REDIS_URL")
+    huawei_obs_ak: str = Field(default="", env="HUAWEI_OBS_AK")
+    huawei_obs_sk: str = Field(default="", env="HUAWEI_OBS_SK")
+    huawei_obs_endpoint: str = Field(default="", env="HUAWEI_OBS_ENDPOINT")
+    huawei_obs_bucket: str = Field(default="", env="HUAWEI_OBS_BUCKET")
+    huawei_ocr_project_id: str = Field(default="", env="HUAWEI_OCR_PROJECT_ID")
+    huawei_ocr_endpoint: str = Field(default="", env="HUAWEI_OCR_ENDPOINT")
+    huawei_sis_project_id: str = Field(default="", env="HUAWEI_SIS_PROJECT_ID")
+    huawei_sis_endpoint: str = Field(default="", env="HUAWEI_SIS_ENDPOINT")
+    harmony_agent_bearer_token: str = Field(default="", env="HARMONY_AGENT_BEARER_TOKEN")
+    celia_agent_id: str = Field(default="", env="CELIA_AGENT_ID")
+
+    # 演示模式开关（控制是否允许 demo_session / demo_* 免登录演示）
+    demo_mode_enabled: bool = Field(default=True, env="DEMO_MODE_ENABLED")
 
     # DashScope ASR
     dashscope_base_url: str = Field(

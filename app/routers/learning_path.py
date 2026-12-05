@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 
 from app.database import get_db
 from app.models import KnowledgeNode, NodeSegmentLink, Segment, VideoCache, _fmt_time
-from app.utils import resolve_owner_mid as _resolve_owner_mid
+from app.utils import require_owner_mid
 from app.config import settings
 from app.services.graph_store import GraphStore
 from app.services.path_recommender import PathRecommender
@@ -105,21 +105,9 @@ def _normalize_ai_path_by_mode(data: dict, mode: str, topic: str = "") -> dict:
     return data
 
 
-def _is_shared_session(session_id: Optional[str]) -> bool:
-    """演示用户或未登录用户共享全部数据"""
-    if not session_id:
-        return True
-    if session_id.startswith("demo_"):
-        return True
-    return False
-
-
-async def _load_graph_store(db: AsyncSession, session_id: Optional[str]) -> GraphStore:
+async def _load_graph_store(db: AsyncSession, owner_mid: int, session_id: Optional[str]) -> GraphStore:
     """按 owner_mid 加载收藏视频的图谱快照（学习路径只基于收藏视频）。"""
-    from app.utils import resolve_owner_mid as _resolve_owner_mid
-    owner_mid = await _resolve_owner_mid(db, session_id)
     graph = GraphStore(graph_path=settings.graph_persist_path)
-    # 学习路径只基于收藏视频
     await graph.load_from_db_favorites_only(db, owner_mid=owner_mid, session_id=session_id)
     return graph
 
@@ -131,21 +119,19 @@ async def search_target_topics(
     session_id: Optional[str] = Query(None, description="会话ID，用于数据隔离"),
     db: AsyncSession = Depends(get_db),
 ):
-    """搜索可作为学习目标的知识节点"""
+    """搜索可作为学习目标的知识节点（严格按 owner_mid 隔离）"""
+    owner_mid = await require_owner_mid(db, session_id)
     pattern = f"%{q}%"
     stmt = (
         select(KnowledgeNode)
         .where(
+            KnowledgeNode.owner_mid == owner_mid,
             KnowledgeNode.review_status != "rejected",
             KnowledgeNode.name.ilike(pattern),
         )
         .order_by(KnowledgeNode.source_count.desc())
         .limit(limit)
     )
-    if not _is_shared_session(session_id):
-        owner_mid = await _resolve_owner_mid(db, session_id)
-        if owner_mid is not None:
-            stmt = stmt.where(KnowledgeNode.owner_mid == owner_mid)
     result = await db.execute(stmt)
     nodes = result.scalars().all()
     return [
@@ -183,13 +169,14 @@ async def generate_learning_path(
     - 每步对应的视频和时间片段
     - 为什么这样推荐
     """
+    owner_mid = await require_owner_mid(db, session_id)
     if not target and node_id is None:
         raise HTTPException(status_code=400, detail="请提供 target 或 node_id")
 
     if mode not in ("beginner", "standard", "quick"):
         mode = "standard"
 
-    gs = await _load_graph_store(db, session_id=session_id)
+    gs = await _load_graph_store(db, owner_mid=owner_mid, session_id=session_id)
 
     # 确定目标节点
     target_id = node_id
@@ -197,25 +184,17 @@ async def generate_learning_path(
         # 按名称搜索
         results = gs.search_nodes_by_name(target, limit=5)
         if not results:
-            # fallback 到 DB
+            # fallback 到 DB（严格按 owner_mid 隔离）
             pattern = f"%{target}%"
-            if session_id:
-                db_result = await db.execute(
-                    select(KnowledgeNode)
-                    .where(
-                        KnowledgeNode.session_id == session_id,
-                        KnowledgeNode.name.ilike(pattern),
-                    )
-                    .order_by(KnowledgeNode.source_count.desc())
-                    .limit(1)
+            db_result = await db.execute(
+                select(KnowledgeNode)
+                .where(
+                    KnowledgeNode.owner_mid == owner_mid,
+                    KnowledgeNode.name.ilike(pattern),
                 )
-            else:
-                db_result = await db.execute(
-                    select(KnowledgeNode)
-                    .where(KnowledgeNode.name.ilike(pattern))
-                    .order_by(KnowledgeNode.source_count.desc())
-                    .limit(1)
-                )
+                .order_by(KnowledgeNode.source_count.desc())
+                .limit(1)
+            )
             node = db_result.scalar_one_or_none()
             if node:
                 target_id = node.id
@@ -242,7 +221,7 @@ async def generate_learning_path(
     # 为每个步骤填充视频和片段信息
     for step in result.get("steps", []):
         nid = step["node_id"]
-        await _fill_step_videos(step, nid, db, session_id=session_id)
+        await _fill_step_videos(step, nid, db, owner_mid=owner_mid)
     _refresh_path_summary(result)
 
     return result
@@ -254,35 +233,26 @@ async def get_popular_topics(
     session_id: Optional[str] = Query(None, description="会话ID，用于数据隔离"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Jingyu: 获取热门学习目标（按 source_count 排序）
-    演示用户: owner_mid=0; 真实用户: 按 owner_mid 隔离; 无session: 全量"""
-    owner_mid = None
-    if session_id:
-        owner_mid = await _resolve_owner_mid(db, session_id)
-    # Jingyu: 演示用户 bili_mid=0，确保能查到 owner_mid=0 的数据
+    """获取热门学习目标（按 owner_mid 严格隔离，按 source_count 排序）"""
+    owner_mid = await require_owner_mid(db, session_id)
     stmt = (
         select(KnowledgeNode)
         .where(
+            KnowledgeNode.owner_mid == owner_mid,
             KnowledgeNode.review_status != "rejected",
             KnowledgeNode.source_count >= 1,
         )
         .order_by(KnowledgeNode.source_count.desc())
         .limit(limit)
     )
-    if owner_mid is not None:
-        stmt = stmt.where(KnowledgeNode.owner_mid == owner_mid)
-    elif session_id and not session_id.startswith("demo_"):
-        stmt = stmt.where(KnowledgeNode.session_id == session_id)
-    # demo_ 或无 session → 不添加过滤，但按 source_count 降序保证质量
     result = await db.execute(stmt)
     nodes = result.scalars().all()
     items = []
     for n in nodes:
         vid_stmt = select(func.count(func.distinct(NodeSegmentLink.video_bvid))).where(
-            NodeSegmentLink.node_id == n.id
+            NodeSegmentLink.node_id == n.id,
+            NodeSegmentLink.owner_mid == owner_mid,
         )
-        if owner_mid is not None:
-            vid_stmt = vid_stmt.where(NodeSegmentLink.owner_mid == owner_mid)
         vid_count = await db.scalar(vid_stmt)
         items.append({
             "id": n.id,
@@ -309,29 +279,27 @@ async def _fill_step_videos(
     step: dict,
     node_id: int,
     db: AsyncSession,
-    session_id: Optional[str] = None,
+    owner_mid: int,
 ) -> None:
-    """为路径步骤填充视频和片段信息"""
-    # 统计视频数
+    """为路径步骤填充视频和片段信息（按 owner_mid 隔离）"""
     vid_stmt = select(func.count(func.distinct(NodeSegmentLink.video_bvid))).where(
-        NodeSegmentLink.node_id == node_id
+        NodeSegmentLink.node_id == node_id,
+        NodeSegmentLink.owner_mid == owner_mid,
     )
-    if session_id:
-        vid_stmt = vid_stmt.where(NodeSegmentLink.session_id == session_id)
     vid_count = await db.scalar(vid_stmt)
     step["has_videos"] = (vid_count or 0) > 0
     step["video_count"] = vid_count or 0
     total_segment_count = 0
 
-    # 获取代表性视频（最多 2 个）
     links_stmt = (
         select(NodeSegmentLink.video_bvid)
-        .where(NodeSegmentLink.node_id == node_id)
+        .where(
+            NodeSegmentLink.node_id == node_id,
+            NodeSegmentLink.owner_mid == owner_mid,
+        )
         .distinct()
         .limit(2)
     )
-    if session_id:
-        links_stmt = links_stmt.where(NodeSegmentLink.session_id == session_id)
     links = await db.execute(links_stmt)
     bvids = [row[0] for row in links.fetchall()]
     step["videos"] = []
@@ -342,20 +310,20 @@ async def _fill_step_videos(
         if not video:
             continue
 
-        # 获取该节点在该视频中的片段
         seg_links_stmt = select(NodeSegmentLink.segment_id).where(
             NodeSegmentLink.node_id == node_id,
             NodeSegmentLink.video_bvid == bvid,
+            NodeSegmentLink.owner_mid == owner_mid,
         )
-        if session_id:
-            seg_links_stmt = seg_links_stmt.where(NodeSegmentLink.session_id == session_id)
         seg_links = await db.execute(seg_links_stmt)
         seg_ids = [r[0] for r in seg_links.fetchall()]
         segs = []
         if seg_ids:
-            seg_stmt = select(Segment).where(Segment.id.in_(seg_ids)).order_by(Segment.start_time)
-            if session_id:
-                seg_stmt = seg_stmt.where(Segment.session_id == session_id)
+            seg_stmt = (
+                select(Segment)
+                .where(Segment.id.in_(seg_ids), Segment.owner_mid == owner_mid)
+                .order_by(Segment.start_time)
+            )
             seg_result = await db.execute(seg_stmt)
             for seg in seg_result.scalars().all():
                 segs.append({
@@ -425,6 +393,7 @@ async def ai_generate_learning_path(
 
     不依赖预编译的知识图谱节点，直接分析视频片段内容。
     """
+    owner_mid = await require_owner_mid(db, request.session_id)
     topic = request.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="请输入学习目标主题")
@@ -434,8 +403,8 @@ async def ai_generate_learning_path(
     profile = _mode_profile(request.mode)
     mode_label = f"{profile['label']} - {profile['instruction']}，输出 {profile['step_range']} 步"
 
-    # Step 1: 搜索相关的视频片段
-    segments_data = await _fetch_relevant_segments(db, topic, request.session_id)
+    # Step 1: 搜索相关的视频片段（严格按 owner_mid 隔离）
+    segments_data = await _fetch_relevant_segments(db, topic, owner_mid=owner_mid)
 
     if not segments_data:
         return await _generate_conceptual_path(topic, request.mode)
@@ -444,12 +413,13 @@ async def ai_generate_learning_path(
     return await _generate_ai_path(topic, request.mode, mode_label, segments_data, db, request.session_id)
 
 
-async def _fetch_relevant_segments(db: AsyncSession, topic: str, session_id: Optional[str] = None) -> list[dict]:
-    """搜索与主题相关的视频片段"""
+async def _fetch_relevant_segments(db: AsyncSession, topic: str, owner_mid: int) -> list[dict]:
+    """搜索与主题相关的视频片段（严格按 owner_mid 隔离）"""
     pattern = f"%{topic}%"
-    stmt = select(KnowledgeNode).where(KnowledgeNode.name.ilike(pattern))
-    if session_id:
-        stmt = stmt.where(KnowledgeNode.session_id == session_id)
+    stmt = select(KnowledgeNode).where(
+        KnowledgeNode.owner_mid == owner_mid,
+        KnowledgeNode.name.ilike(pattern),
+    )
     result = await db.execute(stmt.limit(30))
     nodes = result.scalars().all()
 
@@ -457,14 +427,15 @@ async def _fetch_relevant_segments(db: AsyncSession, topic: str, session_id: Opt
     seen_bvids = set()
 
     for node in nodes[:20]:
-        links_stmt = select(NodeSegmentLink).where(NodeSegmentLink.node_id == node.id)
-        if session_id:
-            links_stmt = links_stmt.where(NodeSegmentLink.session_id == session_id)
+        links_stmt = select(NodeSegmentLink).where(
+            NodeSegmentLink.node_id == node.id,
+            NodeSegmentLink.owner_mid == owner_mid,
+        )
         links = await db.execute(links_stmt.limit(3))
         for link in links.scalars().all():
             seg = await db.get(Segment, link.segment_id)
             video = await db.get(VideoCache, link.video_bvid)
-            if seg and video and link.video_bvid not in seen_bvids:
+            if seg and seg.owner_mid == owner_mid and video and link.video_bvid not in seen_bvids:
                 seen_bvids.add(link.video_bvid)
                 segments_data.append({
                     "video_title": video.title,
@@ -481,12 +452,11 @@ async def _fetch_relevant_segments(db: AsyncSession, topic: str, session_id: Opt
             select(Segment, VideoCache.title, VideoCache.bvid)
             .join(VideoCache, Segment.video_bvid == VideoCache.bvid)
             .where(
-                (Segment.cleaned_text.ilike(pattern)) | (Segment.raw_text.ilike(pattern))
+                Segment.owner_mid == owner_mid,
+                (Segment.cleaned_text.ilike(pattern)) | (Segment.raw_text.ilike(pattern)),
             )
             .limit(20)
         )
-        if session_id:
-            seg_stmt = seg_stmt.where(Segment.session_id == session_id)
         seg_result = await db.execute(seg_stmt)
         for row in seg_result.fetchall():
             seg, title, bvid = row

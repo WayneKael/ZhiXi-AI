@@ -24,25 +24,35 @@ from app.models import (
 from app.services.extractor import (
     NOISE_EN_WORDS, NOISE_ZH_WORDS, OVERLY_BROAD,
 )
-from app.services.llm_provider import get_model_name
+from app.services.llm_provider import get_model_name, is_llm_configured, is_valid_secret
+
+
+# ==================== 标准编译中止异常 (T06.3) ====================
+
+REAL_CONTENT_SOURCE_TYPES = {"subtitle", "asr", "ocr_frame", "slide_doc"}
+MIN_TRANSCRIPT_CHARS = 50
+
+
+class CompileAbortError(Exception):
+    """严格编译模式下的标准可预期中止异常（杜绝静默降级或 0 概念假成功）。"""
+
+    def __init__(self, error_code: str, message: str):
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
 
 
 # ==================== LLM 客户端 ====================
 
-_client: Optional[AsyncOpenAI] = None
-
-
 def _get_client() -> Optional[AsyncOpenAI]:
-    global _client
-    if _client is None:
-        from app.services.llm_provider import get_llm_config
-        api_key, base_url, _model = get_llm_config()
-        if api_key:
-            _client = AsyncOpenAI(
-                api_key=api_key,
-                base_url=base_url,
-            )
-    return _client
+    from app.services.llm_provider import get_llm_config
+    api_key, base_url, _model = get_llm_config()
+    if not is_valid_secret(api_key) or not (base_url or "").strip():
+        return None
+    return AsyncOpenAI(
+        api_key=api_key,
+        base_url=base_url,
+    )
 
 
 # ==================== 编译 Prompt ====================
@@ -239,140 +249,7 @@ def _fmt_time(seconds: Optional[float]) -> str:
     return f"{m}:{s:02d}"
 
 
-# ==================== 核心：编译单个片段 ====================
-
-def _compile_segment_rules(
-    text: str,
-    video_title: str,
-    start_time: Optional[float],
-    end_time: Optional[float],
-) -> dict:
-    """
-    基于规则的片段编译（LLM 不可用时的 fallback）
-
-    从文本中提取概念名词和论断，不使用 LLM
-    """
-    if not text or len(text.strip()) < 30:
-        return {"concepts": [], "claims": [], "prerequisites": []}
-    if _is_low_quality_transcript(text):
-        logger.info("[片段编译] 跳过低质量 ASR/歌词片段，等待标题/网络兜底")
-        return {"concepts": [], "claims": [], "prerequisites": []}
-
-    # 提取英文术语（2+字母，可能含连字符）
-    en_terms = re.findall(r"\b[A-Z][A-Za-z\-]{2,}\b", text)
-    # 提取中文术语（引号、书名号内）
-    zh_quoted = re.findall(r"[「“《](.+?)[」”》]", text)
-    # "XX是/指/即 XX" 模式
-    zh_def_patterns = re.findall(
-        r"([一-鿿《a-zA-Z0-9\-]{2,20})(?:是|是指|指的是|即|也就是|简单来说|通俗来讲|换句话说|指)",
-        text
-    )
-
-    # 停用词
-    stop_words = {
-        "这个", "那个", "可以", "进行", "使用", "通过", "如果", "因为", "所以", "但是",
-        "我们", "他们", "它们", "什么", "哪里", "怎么", "为什么", "如何",
-        "这样", "那样", "这些", "那些", "一些", "一种", "一个",
-        "不过", "而且", "或者", "以及", "并且", "虽然", "然而",
-        "不是", "没有", "不会", "不能", "不用",
-        "就是", "就是说", "主要是", "主要是为了", "实际上",
-    }
-
-    # 从标题提取主题概念
-    title_clean = re.sub(r"【.*?】|\[.*?\]", "", video_title)
-    title_clean = re.sub(r"[|｜\-—·].*$", "", title_clean).strip()
-
-    concepts = {}
-    claims = []
-
-    # 从标题生成主题概念
-    if title_clean and len(title_clean) >= 2:
-        title_key = title_clean.lower()
-        concepts[title_key] = {
-            "name": title_clean,
-            "definition": f"来自视频《{video_title}》的核心主题",
-            "difficulty": 2,
-        }
-
-    # 从中英文术语提取概念
-    all_terms = []
-    seen_terms = set()
-    for term in en_terms:
-        lower = term.strip().lower()
-        if lower not in seen_terms and lower not in stop_words:
-            seen_terms.add(lower)
-            all_terms.append(term.strip())
-
-    for term in zh_quoted:
-        t = term.strip()
-        if t not in seen_terms and t not in stop_words:
-            seen_terms.add(t)
-            all_terms.append(t)
-
-    for term in zh_def_patterns:
-        t = term.strip()
-        if t not in seen_terms and t not in stop_words:
-            seen_terms.add(t)
-            all_terms.append(t)
-
-    # 限制概念数量
-    for i, term in enumerate(all_terms[:6]):
-        key = term.lower().strip()
-        if key and len(key) >= 2:
-            concepts[key] = {
-                "name": term,
-                "definition": f"视频《{video_title}》中讨论的{term}相关内容",
-                "difficulty": min(5, 1 + i // 2),
-            }
-
-    # 生成概念列表
-    concept_list = list(concepts.values())
-
-    # 为每个概念生成 claim（从文本中提取句子）
-    sentences = re.split(r"[。！？\.\!\?\n]", text)
-    for i, sent in enumerate(sentences):
-        sent = sent.strip()
-        if len(sent) < 10:
-            continue
-        # 为匹配到的概念创建 claim
-        for c in concept_list:
-            if c["name"] in sent:
-                claims.append({
-                    "concept": c["name"],
-                    "statement": sent[:200],
-                    "type": "explanation",
-                    "confidence": 0.5,
-                })
-                break
-        if len(claims) >= 6:
-            break
-
-    # 提取前置关系
-    prereq_patterns = re.findall(
-        r"(?:需要|先要|前提是|基于|建立在).*?(?:了解|掌握|学习|熟悉|知道)[一-鿿]{2,15}",
-        text
-    )
-    prerequisites = []
-    seen_prereqs = set()
-    for p in prereq_patterns[:4]:
-        match = re.search(r"(?:了解|掌握|学习|熟悉|知道)([一-鿿]{2,15})", p)
-        if match:
-            prereq = match.group(1).strip()
-            if prereq not in seen_prereqs:
-                seen_prereqs.add(prereq)
-                prerequisites.append(prereq)
-
-    logger.info(
-        f"[规则编译] 提取 {len(concept_list)} 概念, {len(claims)} 论断, "
-        f"{len(prerequisites)} 前置关系"
-    )
-
-    return {
-        "concepts": concept_list,
-        "claims": claims,
-        "prerequisites": prerequisites,
-    }
-
+# ==================== 核心：编译单个片段 (严格真实文本模式 T06.2) ====================
 
 async def _compile_segment(
     text: str,
@@ -381,15 +258,22 @@ async def _compile_segment(
     end_time: Optional[float],
 ) -> dict:
     """
-    对单个片段调用 LLM 进行知识编译
+    对单个片段调用 LLM 进行知识编译（严格模式：严禁规则分词或标题硬凑兜底）。
 
     Returns:
         {"concepts": [...], "claims": [...], "prerequisites": [...]}
     """
+    if not is_llm_configured():
+        raise CompileAbortError(
+            "LLM_NOT_CONFIGURED",
+            "未配置可用的大模型 API 密钥，已中止编译（严禁规则拆词生成伪概念）",
+        )
     client = _get_client()
     if not client:
-        logger.info("LLM 客户端未配置，使用规则引擎编译")
-        return _compile_segment_rules(text, video_title, start_time, end_time)
+        raise CompileAbortError(
+            "LLM_NOT_CONFIGURED",
+            "未配置可用的大模型 API 密钥，已中止编译（严禁规则拆词生成伪概念）",
+        )
 
     # 跳过过短文本
     if not text or len(text.strip()) < 30:
@@ -412,7 +296,7 @@ async def _compile_segment(
                 max_tokens=2000,
                 timeout=30,
             )
-            raw = response.choices[0].message.content.strip()
+            raw = (response.choices[0].message.content or "").strip()
             parsed = _parse_compilation_output(raw)
             return parsed
         except Exception as e:
@@ -421,8 +305,11 @@ async def _compile_segment(
                 logger.warning(f"编译片段失败(尝试{attempt+1})，重试: {e}")
                 await asyncio.sleep(1)
 
-    logger.warning(f"编译片段最终失败: {last_error}，使用规则引擎 fallback")
-    return _compile_segment_rules(text, video_title, start_time, end_time)
+    logger.error(f"编译片段最终失败: {last_error}（严格模式：禁止降级规则引擎）")
+    raise CompileAbortError(
+        "LLM_INVOKE_FAILED",
+        f"大模型编译调用失败，请检查模型配置或网络后重试: {last_error}",
+    )
 
 
 def _parse_compilation_output(raw: str) -> dict:
@@ -760,62 +647,6 @@ def _enforce_node_limits(
     return concept_map
 
 
-def _supplement_from_title(video_title: str, all_text: str) -> list[dict]:
-    """
-    当视频内容匮乏时，从标题提取补充概念。
-    使用简单的规则提取，确保至少有5个概念。
-    """
-    import re
-
-    concepts = []
-    title_clean = re.sub(r"【.*?】|\[.*?\]|[|｜\-—·].*$", "", video_title).strip()
-
-    # 1. 标题本身作为主要概念
-    if title_clean and len(title_clean) >= 2:
-        concepts.append({
-            "name": title_clean,
-            "definition": f"视频核心主题：{title_clean}",
-            "difficulty": 2,
-        })
-
-    # 2. 从标题中提取关键词（按常见分隔符拆分）
-    parts = re.split(r"[、，,/\s]+", title_clean)
-    for part in parts:
-        part = part.strip()
-        if len(part) >= 2 and part != title_clean:
-            concepts.append({
-                "name": part,
-                "definition": f"视频《{video_title}》涉及的主题：{part}",
-                "difficulty": 2,
-            })
-
-    # 3. 从文本中提取高频关键词（简单TF方法）
-    if all_text and len(all_text) > 50:
-        # 提取2-4字中文词组
-        zh_words = re.findall(r"[一-鿿]{2,4}", all_text)
-        word_freq = {}
-        for w in zh_words:
-            # 过滤停用词
-            if w in {"我们", "他们", "可以", "这个", "那个", "什么", "怎么", "为什么",
-                      "就是", "不是", "没有", "这样", "那样", "一些", "一种", "一个",
-                      "因为", "所以", "但是", "虽然", "然而", "不过", "而且", "或者",
-                      "进行", "使用", "通过", "如果", "需要", "问题", "方法", "内容"}:
-                continue
-            word_freq[w] = word_freq.get(w, 0) + 1
-
-        # 取频率最高的前5个
-        top_words = sorted(word_freq.items(), key=lambda x: -x[1])[:5]
-        for word, _ in top_words:
-            if word not in {c["name"] for c in concepts}:
-                concepts.append({
-                    "name": word,
-                    "definition": f"视频《{video_title}》中反复提到的概念",
-                    "difficulty": 2,
-                })
-
-    return concepts
-
-
 # ==================== 知识密度 ====================
 
 def _calculate_density(
@@ -867,215 +698,6 @@ def _calculate_density(
         seg["is_peak"] = seg["knowledge_density"] > avg_density * 1.5
 
     return segments
-
-
-# ==================== 网络调研兜底（低配版） ====================
-
-WEB_RESEARCH_PROMPT = """你是知识图谱构建专家。请根据你的知识，为以下主题生成结构化的概念、定义和论断。
-
-主题：{topic}
-
-补充要求：
-1. 如果主题像课程分集标题，请围绕该分集标题提炼可学习的核心知识点，不要泛泛扩写整个领域。
-2. 概念必须是可教学、可复习的术语或方法，例如算法、协议、密码体制、命令、工具、公式、步骤。
-3. 论断必须说明“这个概念在本主题中要掌握什么”，避免只写百科定义。
-4. 每个概念至少给 1 条论断；论断要具体到用途、原理、步骤、区别、风险或例子。
-5. 不要输出“课程、介绍、学习、内容、视频、方法、代码速度”等空泛节点。
-
-请输出JSON格式（不要输出其他内容）：
-{{
-  "concepts": [
-    {{"name": "概念名", "definition": "一句话定义", "difficulty": 1-5, "confidence": 0.0-1.0}}
-  ],
-  "claims": [
-    {{
-      "concept": "关联概念名",
-      "statement": "具体知识点/论断",
-      "type": "definition|explanation|example|comparison|warning",
-      "confidence": 0.0-1.0
-    }}
-  ],
-  "prerequisites": ["前置概念1"]
-}}
-
-规则：
-1. 只输出该领域公认、无争议的核心概念——不确定的不要输出
-2. 定义必须准确，不能模糊或泛泛而谈
-3. 置信度：核心概念=0.7，辅助概念=0.5，边缘概念=0.3
-4. 概念数量 3-8 个，论断数量 3-12 个
-5. 每个概念必须与主题直接相关——不要把不相关的内容硬塞进来
-6. 如果主题太冷门你不了解，输出空JSON——宁可少不能编
-7. 如果主题是合集/课程标题，只围绕当前标题可确定的知识点输出，不要扩展成整门课的大纲
-8. 不要把“第1集/导学/课程介绍/环境准备”这类结构信息当成知识概念
-9. 论断必须包含用途、原理、步骤、区别、风险、例子中的至少一种具体信息"""
-
-
-async def _compile_from_web(
-    video_title: str,
-    db,
-    bvid: str,
-    session_id: str,
-    owner_mid,
-    content_fetcher=None,
-    page_cid=None,
-) -> Optional[dict]:
-    """
-    网络调研兜底：用视频标题搜索网络，提取知识。
-
-    仅在视频无字幕/ASR内容时调用。
-    每条知识都标注来源URL。
-    """
-    from app.services.web_research import WebResearchService
-    from app.database import get_db_context
-
-    logger.info(f"[{bvid}] 无视频内容，启动网络调研: {video_title}")
-
-    # Step 1: 网络调研
-    # 直接用 LLM 知识生成（不搜网页）
-    client = _get_client()
-    if not client:
-        logger.warning(f"[{bvid}] LLM 不可用")
-        return None
-
-    prompt = WEB_RESEARCH_PROMPT.format(topic=video_title)
-    source_urls_list = ["ai:spark-lite"]
-    sources = []
-
-    try:
-        response = await client.chat.completions.create(
-            model=get_model_name(),
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=3000,
-            timeout=60,
-        )
-        raw = response.choices[0].message.content.strip()
-        parsed = _parse_compilation_output(raw)
-    except Exception as e:
-        logger.warning(f"[{bvid}] LLM 提取失败: {e}")
-        return None
-
-    concepts_data = parsed.get("concepts", [])
-    claims_data = parsed.get("claims", [])
-    prerequisites = parsed.get("prerequisites", [])
-
-    if not concepts_data and not claims_data:
-        logger.info(f"[{bvid}] LLM 未从网络调研中提取到知识")
-        return None
-
-    logger.info(
-        f"[{bvid}] 网络提取: {len(concepts_data)} 概念, "
-        f"{len(claims_data)} 论断"
-    )
-
-    # Step 3: 写入数据库
-    total_claims = 0
-    for c in concepts_data:
-        norm_name = _normalize_name(c.get("name", ""))
-
-        # 检查是否已有同名概念
-        from sqlalchemy import select as sql_select
-        existing = await db.execute(
-            sql_select(Concept).where(
-                Concept.normalized_name == norm_name,
-                Concept.owner_mid == owner_mid,
-            )
-        )
-        concept_row = existing.scalars().first()
-
-        if concept_row:
-            concept_row.source_count += 1
-            if c.get("definition") and not concept_row.definition:
-                concept_row.definition = c["definition"]
-        else:
-            import json as _json
-            # 取 source_urls（概念级别的来源标注）
-            c_source_urls = c.get("source_urls", source_urls_list)
-            if isinstance(c_source_urls, str):
-                c_source_urls = json.loads(c_source_urls) if c_source_urls.startswith('[') else [c_source_urls]
-            if not isinstance(c_source_urls, list):
-                c_source_urls = source_urls_list
-
-            concept_kwargs = {
-                "session_id": session_id,
-                "owner_mid": owner_mid,
-                "name": c.get("name", ""),
-                "normalized_name": norm_name,
-                "definition": c.get("definition", ""),
-                "difficulty": c.get("difficulty", 1),
-                "source_count": 1,
-                "video_count": 1,
-                "video_bvid": bvid,
-            }
-            if hasattr(Concept, "source_type"):
-                concept_kwargs["source_type"] = "web_research"
-            if hasattr(Concept, "source_urls"):
-                concept_kwargs["source_urls"] = _json.dumps(c_source_urls, ensure_ascii=False)
-            concept_row = Concept(**concept_kwargs)
-            db.add(concept_row)
-            await db.flush()
-
-        # 写入该概念下的 Claims。LLM 偶尔会让 claim.concept 与概念名不完全一致，
-        # 这会导致“编译完成但结果页为空”，所以每个概念至少保留一条定义型关联。
-        concept_claim_count = 0
-        for cl in claims_data:
-            if _normalize_name(cl.get("concept", "")) != norm_name:
-                continue
-
-            cl_source_url = cl.get("source_url", "")
-            if not cl_source_url and source_urls_list:
-                cl_source_url = source_urls_list[0]
-
-            claim_row = Claim(
-                session_id=session_id,
-                owner_mid=owner_mid,
-                concept_id=concept_row.id,
-                statement=cl.get("statement", ""),
-                claim_type=cl.get("type", "explanation"),
-                confidence=cl.get("confidence", 0.6),
-                video_bvid=bvid,
-                page_cid=page_cid,
-                raw_text=f"[网络来源] {cl_source_url}",
-            )
-            db.add(claim_row)
-            total_claims += 1
-            concept_claim_count += 1
-
-        if concept_claim_count == 0:
-            fallback_statement = c.get("definition") or f"{c.get('name', '该概念')} 与视频主题相关。"
-            claim_row = Claim(
-                session_id=session_id,
-                owner_mid=owner_mid,
-                concept_id=concept_row.id,
-                statement=fallback_statement,
-                claim_type="definition",
-                confidence=0.5,
-                video_bvid=bvid,
-                page_cid=page_cid,
-                raw_text=f"[网络来源] {source_urls_list[0] if source_urls_list else 'ai'}",
-            )
-            db.add(claim_row)
-            total_claims += 1
-
-    await db.flush()
-    await db.commit()
-
-    concept_count = len(concepts_data)
-    logger.info(
-        f"[{bvid}] 网络调研编译完成: {concept_count} 概念, "
-        f"{total_claims} 论断 (Spark LLM 生成)"
-    )
-
-    return {
-        "bvid": bvid,
-        "concept_count": concept_count,
-        "claim_count": total_claims,
-        "peak_count": 0,
-        "segment_count": 1,
-        "memory_nodes_synced": 0,
-        "source_type": "web_research",
-        "source_urls": source_urls_list,
-    }
 
 
 # ==================== 主入口：编译视频 ====================
@@ -1147,65 +769,56 @@ async def compile_video(
                 logger.info(f"[{bvid}] 创建 VideoCache 记录")
         except Exception as e:
             logger.warning(f"[{bvid}] 创建 VideoCache 失败: {e}")
-    elif video_cache and owner_mid is not None and video_cache.owner_mid != owner_mid:
-        # 已有记录但属于其他用户 → 更新为当前用户的 owner_mid
-        video_cache.owner_mid = owner_mid
-        video_cache.session_id = session_id
+    elif video_cache and owner_mid is not None and video_cache.data_owner_mid is None:
+        video_cache.data_owner_mid = owner_mid
         await db.flush()
         await db.commit()
-        logger.info(f"[{bvid}] 更新 VideoCache owner_mid: {video_cache.owner_mid}")
 
     video_title = page_title or (video_cache.title if video_cache else "未知标题")
-    web_research_topic = f"{video_cache.title} - {page_title}" if (page_title and video_cache and video_cache.title) else video_title
     video_duration = video_cache.duration if video_cache else None
 
-    # Step 1: 获取片段（分集编译时使用指定的 cid）
+    # Step 1: 获取真实多模态文本片段（严格限定 subtitle / asr / ocr_frame / slide_doc）
     segments_data = await content_fetcher.fetch_segments(bvid, cid=page_cid, title=page_title or video_title)
-    # 检查是否只有 basic 信息（无实际内容）
-    has_real_content = any(
-        seg.get("source_type") in ("subtitle", "asr")
-        for seg in (segments_data or [])
-    )
+    real_segments = [
+        seg for seg in (segments_data or [])
+        if seg.get("source_type") in REAL_CONTENT_SOURCE_TYPES
+        and (seg.get("raw_text") or "").strip()
+    ]
+    total_real_chars = sum(len((seg.get("raw_text") or "").strip()) for seg in real_segments)
 
-    if not segments_data or (len(segments_data) == 1 and not has_real_content):
-        # 尝试网络调研兜底
-        only_basic = segments_data and len(segments_data) == 1 and not has_real_content
-        if only_basic:
-            logger.info(f"[{log_id}] 视频仅有标题信息，尝试网络调研")
-        else:
-            logger.warning(f"[{log_id}] 无法获取视频片段，尝试网络调研")
-
-        web_result = await _compile_from_web(
-            video_title=web_research_topic,
-            db=db,
-            bvid=bvid,
-            session_id=session_id,
-            owner_mid=owner_mid,
-            content_fetcher=content_fetcher,
-            page_cid=page_cid,
+    if not real_segments or total_real_chars < MIN_TRANSCRIPT_CHARS:
+        logger.warning(
+            f"[{log_id}] 有效真实文本不足 ({total_real_chars} 字 < {MIN_TRANSCRIPT_CHARS} 字)，严格模式拒绝凭标题编造"
+        )
+        if video_cache:
+            video_cache.extraction_status = "failed"
+            video_cache.process_error = "NO_TRANSCRIPT_AVAILABLE"
+            await db.commit()
+        raise CompileAbortError(
+            "NO_TRANSCRIPT_AVAILABLE",
+            f"视频未获取到足够的真实字幕/语音/板书文本（仅 {total_real_chars} 字，至少需 {MIN_TRANSCRIPT_CHARS} 字），已中止编译",
         )
 
-        if web_result:
-            return web_result
+    if not is_llm_configured():
+        logger.warning(f"[{log_id}] 未配置可用大模型密钥，中止编译")
+        if video_cache:
+            video_cache.extraction_status = "failed"
+            video_cache.process_error = "LLM_NOT_CONFIGURED"
+            await db.commit()
+        raise CompileAbortError(
+            "LLM_NOT_CONFIGURED",
+            "未配置可用的大模型 API 密钥，无法执行严格知识编译（请在 .env 配置有效密钥）",
+        )
 
-        # 网络调研也失败了，返回空结果
-        logger.warning(f"[{log_id}] 网络调研也无结果")
-        return {
-            "bvid": bvid,
-            "concept_count": 0,
-            "claim_count": 0,
-            "peak_count": 0,
-            "segment_count": 0,
-        }
+    segments_data = real_segments
+    logger.info(f"[{bvid}] 获取到 {len(segments_data)} 个真实片段（共 {total_real_chars} 字）")
 
-    logger.info(f"[{bvid}] 获取到 {len(segments_data)} 个片段")
-
-    # 清除此视频的旧编译数据（按 bvid + page_cid 精确清理）
+    # 清除当前用户在此视频此分集的旧编译数据（严格限定 owner_mid，杜绝误删他人数据 T02.3）
     from sqlalchemy import delete as sql_delete
     from app.models import KnowledgeEdge, NodeSegmentLink
 
-    # 1. 找到此视频此分集旧 claims 关联的 concept_id
-    claim_filter = [Claim.video_bvid == bvid]
+    # 1. 找到当前用户此视频此分集旧 claims 关联的 concept_id
+    claim_filter = [Claim.video_bvid == bvid, Claim.owner_mid == owner_mid]
     if is_page:
         claim_filter.append(Claim.page_cid == page_cid)
     old_claims_result = await db.execute(
@@ -1213,13 +826,13 @@ async def compile_video(
     )
     old_concept_ids = set(row[0] for row in old_claims_result.fetchall() if row[0])
 
-    # 2. 删除此视频此分集的所有旧 claims
+    # 2. 删除当前用户此视频此分集的所有旧 claims
     await db.execute(
         sql_delete(Claim).where(*claim_filter)
     )
 
-    # 3. 找到并清理此视频此分集的旧 segments 证据链接
-    seg_filter = [Segment.video_bvid == bvid]
+    # 3. 找到并清理当前用户此视频此分集的旧 segments 证据链接
+    seg_filter = [Segment.video_bvid == bvid, Segment.owner_mid == owner_mid]
     if is_page:
         seg_filter.append(Segment.page_cid == page_cid)
     old_segments_result = await db.execute(
@@ -1230,35 +843,44 @@ async def compile_video(
         await db.execute(
             sql_delete(NodeSegmentLink).where(
                 NodeSegmentLink.video_bvid == bvid,
+                NodeSegmentLink.owner_mid == owner_mid,
                 NodeSegmentLink.segment_id.in_(old_segment_ids),
             )
         )
         await db.execute(
             sql_delete(KnowledgeEdge).where(
                 KnowledgeEdge.evidence_video_bvid == bvid,
+                KnowledgeEdge.owner_mid == owner_mid,
                 KnowledgeEdge.evidence_segment_id.in_(old_segment_ids),
             )
         )
 
-    # 4. 删除此视频此分集的旧 segments
+    # 4. 删除当前用户此视频此分集的旧 segments
     await db.execute(
         sql_delete(Segment).where(*seg_filter)
     )
 
-    # 5. 删除没有其他 claim 的孤儿概念
+    # 5. 删除当前用户没有其他 claim 的孤儿概念
     for cid in old_concept_ids:
         remaining = await db.scalar(
-            select(func.count()).select_from(Claim).where(Claim.concept_id == cid)
+            select(func.count()).select_from(Claim).where(
+                Claim.concept_id == cid,
+                Claim.owner_mid == owner_mid,
+            )
         )
         if remaining == 0:
             await db.execute(
-                sql_delete(Concept).where(Concept.id == cid)
+                sql_delete(Concept).where(
+                    Concept.id == cid,
+                    Concept.owner_mid == owner_mid,
+                )
             )
 
-    # 6. 删除旧的 ConceptRelation（仅限本次重编涉及的旧概念，避免误删其他视频关系）
+    # 6. 删除当前用户旧的 ConceptRelation（仅限本次重编涉及的旧概念）
     if old_concept_ids:
         await db.execute(
             sql_delete(ConceptRelation).where(
+                ConceptRelation.owner_mid == owner_mid,
                 ConceptRelation.source_concept_id.in_(old_concept_ids),
                 ConceptRelation.target_concept_id.in_(old_concept_ids),
             )
@@ -1339,6 +961,17 @@ async def compile_video(
         f"[{bvid}] 证据校验后: {len(concept_map)} 概念, "
         f"{sum(len(c['claims']) for c in concept_map.values())} 论断"
     )
+
+    # 严格拦截 0 概念假成功 (T06.3)
+    if not concept_map:
+        if video_cache:
+            video_cache.extraction_status = "failed"
+            video_cache.process_error = "EMPTY_CONCEPTS_EXTRACTED"
+            await db.commit()
+        raise CompileAbortError(
+            "EMPTY_CONCEPTS_EXTRACTED",
+            "未能从视频真实文本中提炼出带原片证据的有效知识概念，已标记编译失败",
+        )
 
     # Step 4: 写入 Concept 和 Claim 表
     norm_to_concept_id: dict[str, int] = {}

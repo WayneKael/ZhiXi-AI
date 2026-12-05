@@ -1,34 +1,57 @@
 # ============================================================
-# BiliMind - Caddy 反向代理配置
+# 知析 ZhiXi v3.0 — Caddy 反向代理配置 (T24.1 / HC-08)
 # ============================================================
 #
-# 用途：将公网 :80 请求统一转发到 Next.js 前端 (localhost:3000)
-#       Next.js 内置的 /api/proxy 会自动转发 API 请求到 FastAPI (localhost:8000)
+# 站点地址通过环境变量 ZHIXI_SITE_ADDRESS 控制：
+#   1) 当前无域名（裸 IP 访问 http://60.205.202.111/）：
+#      无需配置环境变量，默认监听 ":80"
+#   2) 临时/正式开启公网 HTTPS（小艺云 A2A 回调必选）：
+#      在 systemd 或环境中设置：
+#        ZHIXI_SITE_ADDRESS=你的域名
+#      （若暂未购域名，可先用免配置公网域名 60-205-202-111.sslip.io 测试 HTTPS）
+#      Caddy 将自动申请 Let's Encrypt 证书并强制 HTTP -> HTTPS 跳转。
 #
 # 部署路径：/opt/bilimind/Caddyfile
-#
-# --- 第一阶段：IP 访问 (HTTP) ---
-# 当前配置：监听 80 端口，纯 HTTP
-#
-# --- 第二阶段：域名 + HTTPS ---
-# 将 ":80" 替换为你的域名即可，例如：
-#   bilimind.example.com {
-#       reverse_proxy localhost:3000
-#   }
-# Caddy 会自动申请 Let's Encrypt 证书并配置 HTTPS + HTTP→HTTPS 跳转
 # ============================================================
 
-:80 {
-    # 所有请求转发到 Next.js 前端
-    # Next.js 的 /api/proxy/* 路由会在服务端转发到 FastAPI localhost:8000
-    reverse_proxy localhost:3000 {
-        # 传递真实客户端信息
-        header_up X-Real-IP {remote_host}
-        header_up X-Forwarded-For {remote_host}
-        header_up X-Forwarded-Proto {scheme}
+{$ZHIXI_SITE_ADDRESS::80} {
+    encode zstd gzip
 
-        # 支持 WebSocket / SSE 流式传输（问答流式返回需要）
-        flush_interval -1
+    # 基础安全响应头
+    header {
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # 1) 鸿蒙小艺开放平台 云 A2A 四生命周期端点直通 FastAPI (支持 SSE 流式)
+    handle /harmony-agent/* {
+        reverse_proxy localhost:8000 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            flush_interval -1
+        }
+    }
+
+    # 2) 软硬同源 BuddyEvent 实时通道 (WebSocket C11) 直通 FastAPI
+    handle /ws/buddy* {
+        reverse_proxy localhost:8000 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            flush_interval -1
+        }
+    }
+
+    # 3) 其余前端页面与 /api/proxy/* 请求转发至 Next.js (localhost:3000)
+    handle {
+        reverse_proxy localhost:3000 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            flush_interval -1
+        }
     }
 
     # 访问日志

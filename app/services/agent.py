@@ -242,8 +242,12 @@ class KnowledgeAgent:
 
     async def _tool_vector_search(self, query: str, k: int = 5) -> Any:
         k = max(1, min(int(k or 5), 20))  # 钳制 LLM 传入值
+        if self.owner_mid is None:
+            return []
         rag = get_rag_service()
-        docs = await asyncio.to_thread(rag.search, query, k, None, False, self.session_id)
+        docs = await asyncio.to_thread(
+            rag.search, query, k, None, False, self.session_id, self.owner_mid
+        )
         out = []
         for d in docs:
             meta = d.metadata or {}

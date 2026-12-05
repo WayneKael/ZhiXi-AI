@@ -13,6 +13,7 @@ except ImportError:
     pass
 
 from contextlib import asynccontextmanager
+import shutil
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
@@ -33,6 +34,10 @@ from app.routers import tts
 from app.routers import memory
 from app.routers import agent  # Jingyu: 知识智能体
 from app.routers import profile  # Jingyu: 学生画像
+from app.routers import sync  # v3.0: 多端历史/断点/偏好同步 (C10)
+from app.routers import harmony_cloud_a2a  # v3.0: 小艺云 A2A 四生命周期标准接口 (C09)
+from app.routers import buddy_ws  # v3.0: 软硬同源 BuddyEvent 通道 (C11)
+from app.routers import media  # v3.0: 关键帧受控预览与 OBS 15 分钟签名 (C08)
 
 
 # 配置日志
@@ -120,6 +125,11 @@ app.include_router(tts.router)
 app.include_router(memory.router)
 app.include_router(agent.router)   # Jingyu: 知识智能体
 app.include_router(profile.router)  # Jingyu: 学生画像
+app.include_router(profile.diagnosis_router)  # v3.0: /profile/diagnosis (C07)
+app.include_router(sync.router)
+app.include_router(harmony_cloud_a2a.router)
+app.include_router(buddy_ws.router)
+app.include_router(media.router)
 
 
 @app.get("/")
@@ -137,6 +147,87 @@ async def root():
 async def health_check():
     """健康检查"""
     return {"status": "healthy"}
+
+
+@app.get("/system/capabilities")
+async def system_capabilities():
+    """全栈与华为云能力预检只读接口 (T05.1 / C01)
+
+    仅返回各能力布尔就绪状态与缺失提示，严禁泄露任何密钥前后缀字符。
+    """
+    from app.services.llm_provider import (
+        get_provider_name,
+        is_llm_configured,
+        is_valid_secret,
+    )
+
+    llm_ready = is_llm_configured()
+    llm_provider = get_provider_name()
+
+    db_url = (settings.database_url or "").strip().lower()
+    rds_ready = (
+        any(db_url.startswith(prefix) for prefix in ("postgresql", "mysql"))
+        and "placeholder" not in db_url
+        and "changeme" not in db_url
+    )
+
+    redis_url = (settings.redis_url or "").strip()
+    redis_ready = (
+        redis_url.startswith(("redis://", "rediss://"))
+        and is_valid_secret(redis_url)
+    )
+
+    iam_ready = is_valid_secret(settings.huawei_obs_ak) and is_valid_secret(settings.huawei_obs_sk)
+    obs_ready = (
+        iam_ready
+        and bool((settings.huawei_obs_endpoint or "").strip())
+        and bool((settings.huawei_obs_bucket or "").strip())
+    )
+    ocr_ready = (
+        iam_ready
+        and bool((settings.huawei_ocr_project_id or "").strip())
+        and bool((settings.huawei_ocr_endpoint or "").strip())
+    )
+    sis_ready = (
+        iam_ready
+        and bool((settings.huawei_sis_project_id or "").strip())
+        and bool((settings.huawei_sis_endpoint or "").strip())
+    )
+    celia_a2a_ready = is_valid_secret(settings.harmony_agent_bearer_token)
+    ffmpeg_ready = shutil.which("ffmpeg") is not None
+    demo_ready = bool(getattr(settings, "demo_mode_enabled", True))
+
+    missing_hints: list[str] = []
+    if not llm_ready:
+        missing_hints.append("未检测到可用大模型密钥，当前处于只读演示浏览模式（请在 .env 配置有效 LLM 密钥）")
+    if not rds_ready:
+        missing_hints.append("未配置华为云 RDS 连接串，当前使用本地 SQLite 持久化")
+    if not redis_ready:
+        missing_hints.append("未配置 Redis 连接串，当前使用本地进程 TTL 状态存储")
+    if not obs_ready:
+        missing_hints.append("未配置华为云 OBS 私有桶，关键帧与快照将回退本地目录")
+    if not ocr_ready:
+        missing_hints.append("未配置华为云 OCR，关键帧板书/代码识别暂未启用")
+    if not sis_ready:
+        missing_hints.append("未配置华为云 SIS，无字幕视频将优先回退本地 ASR")
+    if not celia_a2a_ready:
+        missing_hints.append("未配置小艺云 A2A Bearer 鉴权令牌")
+    if not ffmpeg_ready:
+        missing_hints.append("未检测到系统 ffmpeg，本地抽帧与音频转码不可用")
+
+    return {
+        "llm_ready": llm_ready,
+        "llm_provider": llm_provider,
+        "rds_ready": rds_ready,
+        "redis_ready": redis_ready,
+        "obs_ready": obs_ready,
+        "ocr_ready": ocr_ready,
+        "sis_ready": sis_ready,
+        "celia_a2a_ready": celia_a2a_ready,
+        "ffmpeg_ready": ffmpeg_ready,
+        "demo_ready": demo_ready,
+        "missing_hints": missing_hints,
+    }
 
 
 if __name__ == "__main__":
