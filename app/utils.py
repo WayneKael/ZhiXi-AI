@@ -14,6 +14,13 @@ from app.models import UserSession, UserCollection
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 
+def normalize_name(name: Optional[str]) -> str:
+    """标准化概念/节点名称（去首尾空白、折叠多空格并转小写）。"""
+    if not name or not isinstance(name, str):
+        return ""
+    return re.sub(r"\s+", " ", name.strip()).lower()
+
+
 def is_demo_session_id(session_id: Optional[str]) -> bool:
     """仅当开启演示模式且为受控演示会话 ID 时返回 True。"""
     if not getattr(settings, "demo_mode_enabled", True):

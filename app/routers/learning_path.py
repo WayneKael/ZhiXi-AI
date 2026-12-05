@@ -481,6 +481,7 @@ async def _generate_ai_path(
     session_id: Optional[str] = None,
 ) -> dict:
     """用 LLM 从视频片段内容编排学习路径"""
+    profile = _mode_profile(mode)
     from app.services.llm_provider import get_llm_config, get_model_name
     api_key, base_url, _model = get_llm_config()
     client = AsyncOpenAI(

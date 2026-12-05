@@ -34,7 +34,7 @@ async def import_legacy_memory_json(
     if not json_path.exists():
         return {"imported_nodes": 0, "imported_edges": 0, "skipped_nodes": 0, "status": "file_not_found"}
 
-    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    raw = json.loads(json_path.read_text(encoding="utf-8-sig"))
     nodes_data = raw.get("nodes") or []
     edges_data = raw.get("links") or raw.get("edges") or []
 

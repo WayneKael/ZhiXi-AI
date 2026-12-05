@@ -663,7 +663,7 @@ async def _prepare_messages(request: ChatRequest, db: AsyncSession) -> tuple[lis
     # 10) 向量检索（严格按 owner_mid 隔离）
     docs = []
     try:
-        chat_owner_mid = await _resolve_owner_mid(db, request.session_id)
+        chat_owner_mid = await _resolve_chat_owner_mid(db, request.session_id)
         if chat_owner_mid is not None:
             docs = rag.search(
                 question,
