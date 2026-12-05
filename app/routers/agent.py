@@ -6,17 +6,17 @@ GET  /agent/conversations — 获取用户对话历史
 GET  /agent/suggestions   — 获取基于用户知识库的推荐问题
 """
 from datetime import datetime
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from loguru import logger
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models import Conversation, ChatMessage
-from app.routers.auth import get_session
 from app.services.agent import KnowledgeAgent
-from app.utils import resolve_owner_mid
+from app.utils import require_owner_mid
 
 router = APIRouter(prefix="/agent", tags=["智能体"])
 
@@ -33,20 +33,22 @@ class AgentAskResponse(BaseModel):
     citations: list[dict] = []
 
 
+class RenameConversationRequest(BaseModel):
+    session_id: Optional[str] = None
+    title: str
+
+
 @router.post("/ask")
 async def agent_ask(request: AgentAskRequest, db: AsyncSession = Depends(get_db)):
-    """智能体问答：自主调用工具检索本会话知识库后作答，自动保存对话历史。"""
+    """智能体问答：自主调用工具检索本会话知识库后作答，自动保存至统一对话历史表（严格按 owner_mid 隔离）。"""
     if not request.question or not request.question.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
-    if not request.session_id or not await get_session(request.session_id):
-        raise HTTPException(status_code=401, detail="会话无效或已过期，请重新登录")
+    owner_mid = await require_owner_mid(db, request.session_id)
+    assert request.session_id is not None
 
-    owner_mid = await resolve_owner_mid(db, request.session_id) if request.session_id else None
-
-    # Jingyu: 自动创建或复用对话
+    # 自动创建或按 owner_mid 复用对话（支持跨端续问 T29.1）
     conv_id = request.conversation_id
     if not conv_id:
-        # 查找最近活跃对话（24小时内）
         conv = Conversation(
             session_id=request.session_id,
             owner_mid=owner_mid,
@@ -57,18 +59,16 @@ async def agent_ask(request: AgentAskRequest, db: AsyncSession = Depends(get_db)
         await db.refresh(conv)
         conv_id = conv.id
     else:
-        # 验证对话归属
         result = await db.execute(
             select(Conversation).where(
                 Conversation.id == conv_id,
-                Conversation.session_id == request.session_id,
+                Conversation.owner_mid == owner_mid,
             )
         )
         conv = result.scalar_one_or_none()
         if not conv:
-            raise HTTPException(status_code=404, detail="对话不存在或不属于当前会话")
+            raise HTTPException(status_code=404, detail="对话不存在或无权访问")
 
-    # Jingyu: 保存用户消息
     user_msg = ChatMessage(
         conversation_id=conv_id,
         session_id=request.session_id,
@@ -79,7 +79,6 @@ async def agent_ask(request: AgentAskRequest, db: AsyncSession = Depends(get_db)
     db.add(user_msg)
     await db.commit()
 
-    # 执行智能体
     agent = KnowledgeAgent(db, request.session_id)
     try:
         result = await agent.run(request.question.strip())
@@ -87,49 +86,49 @@ async def agent_ask(request: AgentAskRequest, db: AsyncSession = Depends(get_db)
         logger.error(f"智能体执行失败: {e}")
         raise HTTPException(status_code=500, detail="智能体执行失败，请稍后重试")
 
-    # Jingyu: 保存 AI 回答
+    citations = result.get("citations") or []
     assistant_msg = ChatMessage(
         conversation_id=conv_id,
         session_id=request.session_id,
         owner_mid=owner_mid,
         role="assistant",
         content=result["answer"],
-        sources_json=result.get("citations"),
+        sources_json=citations,
+        evidence_json=citations,
+        grounding_status="grounded" if citations else "partial_supplement",
     )
     db.add(assistant_msg)
 
-    # 更新对话时间
     conv.updated_at = datetime.utcnow()
     await db.commit()
 
     return AgentAskResponse(
         answer=result["answer"],
         conversation_id=conv_id,
-        citations=result.get("citations", []),
+        citations=citations,
     )
 
 
 @router.get("/conversations")
 async def list_conversations(
-    session_id: str = Query(..., description="会话ID"),
+    session_id: Optional[str] = Query(None, description="会话ID"),
     limit: int = Query(20, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
 ):
-    """Jingyu: 获取当前用户的对话历史列表（带最近消息预览）"""
-    owner_mid = await resolve_owner_mid(db, session_id)
+    """获取当前用户的统一对话历史列表（强制 owner_mid 隔离）"""
+    owner_mid = await require_owner_mid(db, session_id)
 
-    query = select(Conversation).order_by(desc(Conversation.updated_at)).limit(limit)
-    if owner_mid is not None:
-        query = query.where(Conversation.owner_mid == owner_mid)
-    else:
-        query = query.where(Conversation.session_id == session_id)
-
+    query = (
+        select(Conversation)
+        .where(Conversation.owner_mid == owner_mid)
+        .order_by(desc(Conversation.updated_at))
+        .limit(limit)
+    )
     result = await db.execute(query)
     conversations = result.scalars().all()
 
     out = []
     for conv in conversations:
-        # 获取消息数
         msg_count_result = await db.execute(
             select(func.count(ChatMessage.id)).where(
                 ChatMessage.conversation_id == conv.id
@@ -137,20 +136,27 @@ async def list_conversations(
         )
         msg_count = msg_count_result.scalar() or 0
 
-        # 获取最近消息（用于预览）
         msgs_result = await db.execute(
             select(ChatMessage).where(
                 ChatMessage.conversation_id == conv.id
-            ).order_by(ChatMessage.created_at).limit(50)
+            ).order_by(ChatMessage.created_at, ChatMessage.id).limit(50)
         )
         messages = [
-            {"role": m.role, "content": m.content}
+            {
+                "role": m.role,
+                "content": m.content,
+                "evidence": m.evidence_json if m.evidence_json is not None else (m.sources_json or []),
+                "grounding_status": m.grounding_status,
+            }
             for m in msgs_result.scalars().all()
         ]
 
         out.append({
             "id": conv.id,
             "title": conv.title,
+            "source_type": conv.source_type,
+            "source_id": conv.source_id,
+            "page_cid": conv.page_cid,
             "message_count": msg_count,
             "messages": messages,
             "created_at": conv.created_at.isoformat() if conv.created_at else "",
@@ -160,12 +166,68 @@ async def list_conversations(
     return {"conversations": out, "total": len(out)}
 
 
-@router.get("/suggestions")
-async def get_suggestions(
-    session_id: str = Query(..., description="会话ID"),
+@router.patch("/conversations/{conversation_id}")
+async def rename_conversation(
+    conversation_id: int,
+    req: RenameConversationRequest,
+    session_id: Optional[str] = Query(None, description="会话ID"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Jingyu: 基于用户知识库生成推荐问题"""
+    """重命名当前用户的统一对话会话（严格校验 owner_mid 归属 T29.1）"""
+    sid = req.session_id or session_id
+    owner_mid = await require_owner_mid(db, sid)
+    new_title = (req.title or "").strip()
+    if not new_title:
+        raise HTTPException(status_code=400, detail="对话标题不能为空")
+
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.owner_mid == owner_mid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(status_code=404, detail="对话不存在或无权访问")
+
+    conv.title = new_title[:100]
+    conv.updated_at = datetime.utcnow()
+    await db.commit()
+    return {"id": conv.id, "title": conv.title, "updated_at": conv.updated_at.isoformat()}
+
+
+@router.delete("/conversations/{conversation_id}")
+async def delete_agent_conversation(
+    conversation_id: int,
+    session_id: Optional[str] = Query(None, description="会话ID"),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除当前用户的统一对话会话（严格校验 owner_mid 归属 T29.1）"""
+    owner_mid = await require_owner_mid(db, session_id)
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.owner_mid == owner_mid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(status_code=404, detail="对话不存在或无权访问")
+    await db.execute(delete(ChatMessage).where(ChatMessage.conversation_id == conversation_id))
+    await db.delete(conv)
+    await db.commit()
+    return {"message": "对话已删除", "id": conversation_id}
+
+
+@router.get("/suggestions")
+async def get_suggestions(
+    session_id: Optional[str] = Query(None, description="会话ID"),
+    db: AsyncSession = Depends(get_db),
+):
+    """基于当前用户知识库生成推荐问题（强制鉴权隔离）"""
+    await require_owner_mid(db, session_id)
     from app.routers.tree import _load_graph_store
 
     try:

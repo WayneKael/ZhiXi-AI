@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models import KnowledgeEdge, KnowledgeNode, UserCollection, MemoryNode, MemoryEdge, NodeSegmentLink
 from app.services.tree_builder import _is_noise_name
-from app.utils import resolve_owner_mid, get_favorite_bvids
+from app.utils import resolve_owner_mid, require_owner_mid, get_favorite_bvids
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 
@@ -159,129 +159,92 @@ def _is_valid_memory_item(name: str, content: str = "") -> bool:
 
 
 @router.get("/stats")
-async def get_stats(session_id: str = Query(""), db: AsyncSession = Depends(get_db)):
-    """获取记忆统计（只统计收藏视频关联的知识）"""
-    owner_mid = await _get_owner_mid(db, session_id) if session_id else None
-    if session_id and owner_mid is None:
-        return {
-            "total_concepts": 0,
-            "memory_nodes": 0,
-            "favorite_videos": 0,
-            "study_logs": 0,
-            "tracked_videos": 0,
-            "total_seconds": 0,
-            "study_days": 0,
-        }
+async def get_stats(session_id: Optional[str] = Query(None), db: AsyncSession = Depends(get_db)):
+    """获取记忆统计（强制会话鉴权，完全从数据库按 owner_mid 统计，零文件依赖 T30.1）"""
+    owner_mid = await require_owner_mid(db, session_id)
 
-    # 获取收藏视频 bvids
     favorite_bvids = await get_favorite_bvids(db, owner_mid)
-
     current_node_ids = await _get_current_tree_node_ids(db, owner_mid)
 
-    if owner_mid is not None:
-        if owner_mid != 0 and not current_node_ids:
-            return {
-                "total_concepts": 0,
-                "memory_nodes": 0,
-                "favorite_videos": len(favorite_bvids),
-                "study_logs": 0,
-                "tracked_videos": len(favorite_bvids),
-                "total_seconds": 0,
-                "study_days": 0,
-            }
-        mem_query = select(MemoryNode).where(MemoryNode.owner_mid == owner_mid)
-        if owner_mid != 0:
-            mem_query = mem_query.where(MemoryNode.knowledge_node_id.in_(current_node_ids))
-        mem_result = await db.execute(mem_query)
-        valid_memory_nodes = [
-            mem for mem in mem_result.scalars().all()
+    if owner_mid != 0 and not current_node_ids:
+        direct_mem_res = await db.execute(
+            select(MemoryNode).where(MemoryNode.owner_mid == owner_mid)
+        )
+        direct_mems = [
+            mem for mem in direct_mem_res.scalars().all()
             if _is_valid_memory_item(mem.name, mem.content or mem.definition or "")
         ]
-
-        kn_query = select(KnowledgeNode).where(
-            KnowledgeNode.owner_mid == owner_mid,
-            KnowledgeNode.node_type != "topic",
-        )
-        if owner_mid != 0:
-            kn_query = kn_query.where(KnowledgeNode.id.in_(current_node_ids))
-        kn_result = await db.execute(kn_query)
-        valid_knowledge_nodes = [
-            kn for kn in kn_result.scalars().all()
-            if _is_valid_memory_item(kn.name, kn.definition or "")
-        ]
-
-        kn_count = len(valid_knowledge_nodes)
-        display_mem_count = len(valid_memory_nodes) or kn_count
-        return {
-            "total_concepts": kn_count,
-            "memory_nodes": display_mem_count,
-            "favorite_videos": len(favorite_bvids),
-            "study_logs": display_mem_count,
-            "tracked_videos": len(favorite_bvids),
-            "total_seconds": display_mem_count * 90,
-            "study_days": 1 if display_mem_count else 0,
-        }
-
-        # 统计 MemoryNode（只属于收藏视频）
-        mem_count = await db.scalar(
-            select(func.count()).select_from(MemoryNode).where(
-                MemoryNode.owner_mid == owner_mid
-            )
-        ) or 0
-
-        # 统计 KnowledgeNode（只属于收藏视频关联的）
-        kn_count = await db.scalar(
-            select(func.count()).select_from(KnowledgeNode).where(
+        direct_kn_res = await db.execute(
+            select(KnowledgeNode).where(
                 KnowledgeNode.owner_mid == owner_mid,
                 KnowledgeNode.node_type != "topic",
             )
-        ) or 0
-        display_mem_count = mem_count or kn_count
-
+        )
+        direct_kns = [
+            kn for kn in direct_kn_res.scalars().all()
+            if _is_valid_memory_item(kn.name, kn.definition or "")
+        ]
+        display_cnt = len(direct_mems) or len(direct_kns)
         return {
-            "total_concepts": kn_count,
-            "memory_nodes": display_mem_count,
+            "total_concepts": len(direct_kns),
+            "memory_nodes": display_cnt,
             "favorite_videos": len(favorite_bvids),
-            "study_logs": display_mem_count,
+            "study_logs": display_cnt,
             "tracked_videos": len(favorite_bvids),
-            "total_seconds": display_mem_count * 90,
-            "study_days": 1 if display_mem_count else 0,
+            "total_seconds": display_cnt * 90,
+            "study_days": 1 if display_cnt else 0,
         }
-    else:
-        mem_count = await db.scalar(
-            select(func.count()).select_from(MemoryNode)
-        ) or 0
-        return {
-            "total_concepts": 0,
-            "memory_nodes": mem_count,
-            "favorite_videos": 0,
-            "study_logs": 0,
-            "tracked_videos": 0,
-            "total_seconds": 0,
-            "study_days": 0,
-        }
+
+    mem_query = select(MemoryNode).where(MemoryNode.owner_mid == owner_mid)
+    if owner_mid != 0:
+        mem_query = mem_query.where(MemoryNode.knowledge_node_id.in_(current_node_ids))
+    mem_result = await db.execute(mem_query)
+    valid_memory_nodes = [
+        mem for mem in mem_result.scalars().all()
+        if _is_valid_memory_item(mem.name, mem.content or mem.definition or "")
+    ]
+
+    kn_query = select(KnowledgeNode).where(
+        KnowledgeNode.owner_mid == owner_mid,
+        KnowledgeNode.node_type != "topic",
+    )
+    if owner_mid != 0:
+        kn_query = kn_query.where(KnowledgeNode.id.in_(current_node_ids))
+    kn_result = await db.execute(kn_query)
+    valid_knowledge_nodes = [
+        kn for kn in kn_result.scalars().all()
+        if _is_valid_memory_item(kn.name, kn.definition or "")
+    ]
+
+    kn_count = len(valid_knowledge_nodes)
+    display_mem_count = len(valid_memory_nodes) or kn_count
+    return {
+        "total_concepts": kn_count,
+        "memory_nodes": display_mem_count,
+        "favorite_videos": len(favorite_bvids),
+        "study_logs": display_mem_count,
+        "tracked_videos": len(favorite_bvids),
+        "total_seconds": display_mem_count * 90,
+        "study_days": 1 if display_mem_count else 0,
+    }
 
 
 @router.get("/history")
 async def get_history(
     limit: int = Query(50),
-    session_id: str = Query(""),
+    session_id: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取记忆历史节点列表（只返回收藏视频关联的）"""
-    owner_mid = await _get_owner_mid(db, session_id) if session_id else None
-
-    if owner_mid is None:
-        return {"items": []}
+    """获取记忆历史节点列表（强制会话鉴权 + 数据库按 owner_mid 隔离 T30.1）"""
+    owner_mid = await require_owner_mid(db, session_id)
 
     current_node_ids = await _get_current_tree_node_ids(db, owner_mid)
-    if owner_mid != 0 and not current_node_ids:
-        return {"items": []}
+    restrict_to_tree = owner_mid != 0 and bool(current_node_ids)
 
     mem_query = select(MemoryNode).where(
         MemoryNode.owner_mid == owner_mid,
     ).order_by(MemoryNode.updated_at.desc()).limit(max(limit * 6, limit))
-    if owner_mid != 0:
+    if restrict_to_tree:
         mem_query = mem_query.where(MemoryNode.knowledge_node_id.in_(current_node_ids))
 
     result = await db.execute(mem_query)
@@ -296,7 +259,7 @@ async def get_history(
             KnowledgeNode.owner_mid == owner_mid,
             KnowledgeNode.node_type != "topic",
         )
-        if owner_mid != 0:
+        if restrict_to_tree:
             kn_query = kn_query.where(KnowledgeNode.id.in_(current_node_ids))
         kn_result = await db.execute(
             kn_query.order_by(KnowledgeNode.updated_at.desc()).limit(limit)
@@ -345,7 +308,7 @@ async def get_history(
             KnowledgeNode.owner_mid == owner_mid,
             KnowledgeNode.node_type != "topic",
         )
-        if owner_mid != 0:
+        if restrict_to_tree:
             kn_query = kn_query.where(KnowledgeNode.id.in_(current_node_ids))
         kn_result = await db.execute(
             kn_query.order_by(KnowledgeNode.updated_at.desc()).limit(200)
@@ -376,21 +339,19 @@ async def get_history(
 
 
 @router.post("/sync-from-knowledge")
-async def sync(session_id: str = Query(""), db: AsyncSession = Depends(get_db)):
-    """从知识图谱同步到记忆系统（只同步收藏视频关联的节点）"""
-    owner_mid = await _get_owner_mid(db, session_id) if session_id else None
-    if owner_mid is None:
-        return {"synced": 0, "status": "no_session"}
+async def sync(session_id: Optional[str] = Query(None), db: AsyncSession = Depends(get_db)):
+    """从知识图谱幂等全量修复同步到记忆系统（兜底接口 T30.2）"""
+    owner_mid = await require_owner_mid(db, session_id)
+    assert session_id is not None
 
     current_node_ids = await _get_current_tree_node_ids(db, owner_mid)
-    if owner_mid != 0 and not current_node_ids:
-        return {"synced": 0, "skipped": 0, "edges_synced": 0, "status": "no_current_tree_nodes"}
+    restrict_to_tree = owner_mid != 0 and bool(current_node_ids)
 
     kn_query = select(KnowledgeNode).where(
         KnowledgeNode.owner_mid == owner_mid,
         KnowledgeNode.node_type != "topic",
     )
-    if owner_mid != 0:
+    if restrict_to_tree:
         kn_query = kn_query.where(KnowledgeNode.id.in_(current_node_ids))
     kn_result = await db.execute(kn_query)
     count = 0
@@ -441,6 +402,7 @@ async def sync(session_id: str = Query(""), db: AsyncSession = Depends(get_db)):
                 KnowledgeEdge.owner_mid == owner_mid,
                 KnowledgeEdge.source_node_id.in_(node_id_to_memory_id.keys()),
                 KnowledgeEdge.target_node_id.in_(node_id_to_memory_id.keys()),
+                (KnowledgeEdge.review_status.is_(None)) | (KnowledgeEdge.review_status != "rejected"),
             )
         )
         for edge in edge_result.scalars().all():
@@ -472,63 +434,3 @@ async def sync(session_id: str = Query(""), db: AsyncSession = Depends(get_db)):
 
     await db.commit()
     return {"synced": count, "skipped": skipped, "edges_synced": edge_count, "status": "ok"}
-
-    favorite_bvids = await get_favorite_bvids(db, owner_mid)
-    if not favorite_bvids:
-        return {"synced": 0, "status": "no_favorites"}
-
-    from app.models import NodeSegmentLink
-    now = datetime.datetime.utcnow().isoformat()
-
-    # 获取收藏视频关联的知识节点
-    link_result = await db.execute(
-        select(NodeSegmentLink.node_id).where(
-            NodeSegmentLink.video_bvid.in_(favorite_bvids),
-            NodeSegmentLink.owner_mid == owner_mid,
-        ).distinct()
-    )
-    node_ids = [row[0] for row in link_result.fetchall()]
-    if not node_ids:
-        return {"synced": 0, "status": "no_nodes"}
-
-    # 获取对应的 KnowledgeNode
-    kn_result = await db.execute(
-        select(KnowledgeNode).where(
-            KnowledgeNode.id.in_(node_ids),
-            KnowledgeNode.owner_mid == owner_mid,
-        )
-    )
-    count = 0
-    for kn in kn_result.scalars().all():
-        existing = await db.execute(
-            select(MemoryNode).where(
-                MemoryNode.knowledge_node_id == kn.id,
-                MemoryNode.owner_mid == owner_mid,
-            )
-        )
-        if existing.scalars().first():
-            continue
-
-        mem = MemoryNode(
-            memory_type="semantic",
-            memory_layer="short_term",
-            name=kn.name,
-            normalized_name=kn.normalized_name or kn.name.lower().strip(),
-            definition=kn.definition or "",
-            content=kn.definition or "",
-            base_strength=kn.confidence or 0.5,
-            stability=1.0,
-            recall_count=0,
-            confidence=kn.confidence or 0.5,
-            source_count=kn.source_count or 1,
-            difficulty=kn.difficulty or 1,
-            knowledge_node_id=kn.id,
-            evidence_json=[],
-            session_id=session_id,
-            owner_mid=owner_mid,
-        )
-        db.add(mem)
-        count += 1
-
-    await db.commit()
-    return {"synced": count, "status": "ok"}

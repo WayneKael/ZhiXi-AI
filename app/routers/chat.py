@@ -9,6 +9,7 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query, Depends
 from fastapi.responses import StreamingResponse
 from loguru import logger
+from pydantic import BaseModel
 from sqlalchemy import select, func, or_, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from openai import OpenAI
@@ -889,6 +890,41 @@ async def get_conversation(
         created_at=conv.created_at.isoformat() if conv.created_at else "",
         updated_at=conv.updated_at.isoformat() if conv.updated_at else "",
     )
+
+
+class RenameChatConversationRequest(BaseModel):
+    session_id: Optional[str] = None
+    title: str
+
+
+@router.patch("/conversations/{conversation_id}")
+async def rename_chat_conversation(
+    conversation_id: int,
+    req: RenameChatConversationRequest,
+    session_id: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """重命名对话（严格校验 owner_mid 归属，统一对齐 /chat /evidence /agent T29.1）"""
+    from app.utils import require_owner_mid
+    sid = req.session_id or session_id
+    owner_mid = await require_owner_mid(db, sid)
+    new_title = (req.title or "").strip()
+    if not new_title:
+        raise HTTPException(status_code=400, detail="对话标题不能为空")
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.owner_mid == owner_mid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(status_code=404, detail="对话不存在或无权访问")
+    conv.title = new_title[:100]
+    conv.updated_at = datetime.utcnow()
+    await db.commit()
+    return {"id": conv.id, "title": conv.title, "updated_at": conv.updated_at.isoformat()}
 
 
 @router.delete("/conversations/{conversation_id}")

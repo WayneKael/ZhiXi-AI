@@ -387,3 +387,115 @@ async def test_buddy_events_emitted_from_evidence_and_srs(client, db_session):
     r_latest_2 = await client.get("/ws/buddy/latest", params={"session_id": "sess_a"})
     assert r_latest_2.status_code == 200
     assert r_latest_2.json()["event"]["event"] == "SRS_DUE_LOADED"
+
+
+@pytest.mark.asyncio
+async def test_agent_and_chat_unified_rename_delete_isolation(client, db_session):
+    conv_a = Conversation(
+        session_id="sess_a",
+        owner_mid=40001,
+        title="初始标题",
+    )
+    db_session.add(conv_a)
+    await db_session.commit()
+    await db_session.refresh(conv_a)
+
+    # Bob 越权通过 /agent 和 /chat 重命名或删除 Alice 对话均必须 404
+    assert (
+        await client.patch(
+            f"/agent/conversations/{conv_a.id}",
+            json={"session_id": "sess_b", "title": "被篡改标题"},
+        )
+    ).status_code == 404
+    assert (
+        await client.patch(
+            f"/chat/conversations/{conv_a.id}",
+            json={"session_id": "sess_b", "title": "被篡改标题"},
+        )
+    ).status_code == 404
+    assert (
+        await client.delete(f"/agent/conversations/{conv_a.id}", params={"session_id": "sess_b"})
+    ).status_code == 404
+
+    # Alice 可通过 /chat 或 /agent 正常重命名，并在 /agent/conversations 看到
+    r_ren = await client.patch(
+        f"/chat/conversations/{conv_a.id}",
+        json={"session_id": "sess_a", "title": "数据结构专题讨论"},
+    )
+    assert r_ren.status_code == 200
+    assert r_ren.json()["title"] == "数据结构专题讨论"
+
+    r_list = await client.get("/agent/conversations", params={"session_id": "sess_a"})
+    assert r_list.status_code == 200
+    assert r_list.json()["conversations"][0]["title"] == "数据结构专题讨论"
+
+    # 未登录访问 /agent/conversations 与 /agent/suggestions 必须 401
+    assert (await client.get("/agent/conversations")).status_code == 401
+    assert (await client.get("/agent/suggestions")).status_code == 401
+
+    # Alice 通过 /agent 删除成功
+    r_del = await client.delete(f"/agent/conversations/{conv_a.id}", params={"session_id": "sess_a"})
+    assert r_del.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_memory_router_strict_auth_and_tree_builder_semantic_edges(client, db_session):
+    # 1) /api/memory/stats 与 /api/memory/history 拒绝匿名越权读取
+    assert (await client.get("/api/memory/stats")).status_code == 401
+    assert (await client.get("/api/memory/history")).status_code == 401
+
+    # 2) TreeBuilder 导出 4 类标准语义边并标注 pending / 过滤 rejected
+    from app.services.tree_builder import CANONICAL_SEMANTIC_EDGE_TYPES, TreeBuilder
+
+    n1 = KnowledgeNode(owner_mid=40001, session_id="sess_a", node_type="topic", name="数据结构", normalized_name="数据结构", confidence=0.95, source_count=3)
+    n2 = KnowledgeNode(owner_mid=40001, session_id="sess_a", node_type="concept", name="栈帧", normalized_name="栈帧", confidence=0.9, source_count=2)
+    n3 = KnowledgeNode(owner_mid=40001, session_id="sess_a", node_type="concept", name="尾递归", normalized_name="尾递归", confidence=0.88, source_count=2)
+    db_session.add_all([n1, n2, n3])
+    await db_session.flush()
+    db_session.add_all([
+        KnowledgeEdge(owner_mid=40001, source_node_id=n2.id, target_node_id=n3.id, relation_type="prerequisite_of", confidence=0.55, review_status="pending"),
+        KnowledgeEdge(owner_mid=40001, source_node_id=n3.id, target_node_id=n2.id, relation_type="comparison", confidence=0.4, review_status="rejected"),
+    ])
+    await db_session.commit()
+
+    gs = GraphStore()
+    await gs.load_from_db(db_session, owner_mid=40001, session_id="sess_a")
+    built = TreeBuilder(gs).build_tree(min_confidence=0.3)
+    sem_edges = built["semantic_edges"]
+    assert len(sem_edges) == 1
+    assert sem_edges[0]["relation_type"] == "prerequisite"
+    assert sem_edges[0]["relation_type"] in CANONICAL_SEMANTIC_EDGE_TYPES
+    assert sem_edges[0]["review_status"] == "pending"
+    assert built["stats"]["pending_edges_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_content_fetcher_adapter_and_ocr_pipeline(tmp_path):
+    from app.services.content_fetcher import ContentFetcher
+
+    doc_file = tmp_path / "lecture1.md"
+    doc_file.write_text("# 递归\n递归终止条件用于防止栈溢出。\n\n# 分治\n将问题划分为子问题递归求解。", encoding="utf-8")
+
+    fetcher = ContentFetcher(bilibili_service=None, asr_service=None)  # type: ignore[arg-type]
+    content, segments = await fetcher.fetch_from_url(str(doc_file))
+    assert content.title
+    assert len(segments) >= 2
+    assert segments[0]["modality_type"] == "slide_doc"
+
+    # 验证 extract_ocr_segments 正确生成 modality_type='ocr_frame' 片段
+    fake_img = tmp_path / "frame_10.jpg"
+    fake_img.write_bytes(b"\xff\xd8\xff\xe0fakejpg")
+    with patch(
+        "app.services.content_fetcher.multimodal_service.recognize_keyframe_ocr",
+        return_value={"ok": True, "text": "if (n <= 1) return 1; // 递归终止条件", "confidence": 0.94},
+    ):
+        ocr_segs = await fetcher.extract_ocr_segments(
+            bvid="BV1OCR001",
+            keyframes=[{"timestamp": 10.0, "local_path": str(fake_img), "relative_key": "frames/BV1OCR001/frame_10.jpg"}],
+            page_cid=101,
+        )
+    assert len(ocr_segs) == 1
+    assert ocr_segs[0]["modality_type"] == "ocr_frame"
+    assert ocr_segs[0]["ocr_confidence"] == 0.94
+    assert ocr_segs[0]["page_cid"] == 101
+

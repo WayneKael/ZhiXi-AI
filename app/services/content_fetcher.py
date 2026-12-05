@@ -3,6 +3,7 @@ BiliMind 知识树学习导航系统
 
 视频内容获取服务 — 三级降级策略 + Segment 输出
 """
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 import asyncio
@@ -15,8 +16,11 @@ import httpx
 from loguru import logger
 from app.models import VideoContent, ContentSource, SourceType
 from app.config import settings
+from app.services.adapters import resolve_adapter
 from app.services.bilibili import BilibiliService
 from app.services.asr import ASRService
+from app.services.huawei_asr_ocr import multimodal_service, select_keyframe_timestamps
+from app.services.huawei_obs import obs_service
 
 
 def identify_platform(url: str) -> tuple[str, dict]:
@@ -39,6 +43,8 @@ def identify_platform(url: str) -> tuple[str, dict]:
         from app.services.zhihu import ZhihuService
         parsed = ZhihuService.parse_url(url)
         return "zhihu", parsed or {}
+    elif url.lower().endswith((".pdf", ".pptx", ".ppt", ".md", ".txt")) or url.startswith("doc://"):
+        return "document", {"path": url}
     return "unknown", {}
 
 
@@ -142,8 +148,74 @@ class ContentFetcher:
             finally:
                 await zhihu.close()
 
+        elif platform == "document":
+            raw_doc = params.get("path") or url
+            adapter = resolve_adapter(raw_doc)
+            if adapter is None:
+                raise ValueError(f"无法匹配文档适配器: {raw_doc}")
+            ref = adapter.parse_ref(raw_doc)
+            meta = await adapter.fetch_metadata(ref)
+            raw_payload = {}
+            doc_path = Path(raw_doc.replace("doc://", "").replace("doc:", ""))
+            if doc_path.exists() and doc_path.is_file():
+                raw_payload["text"] = doc_path.read_text(encoding="utf-8", errors="ignore")
+            adapter_segs = await adapter.extract_segments(ref, raw_payload=raw_payload)
+            segments = [
+                {
+                    "segment_index": s.segment_index,
+                    "start_time": s.start_time,
+                    "end_time": s.end_time,
+                    "raw_text": s.raw_text,
+                    "source_type": "slide_doc",
+                    "modality_type": s.modality_type or "slide_doc",
+                    "page_cid": s.page_cid,
+                    "confidence": s.confidence,
+                }
+                for s in adapter_segs
+            ]
+            content = VideoContent(
+                bvid=meta.get("source_id") or ref.source_id,
+                title=meta.get("title") or ref.source_id,
+                content="\n\n".join(s["raw_text"] for s in segments),
+                source=ContentSource.SUBTITLE,
+                source_type=SourceType.BILIBILI,
+            )
+            return content, segments
+
         else:
             raise ValueError(f"不支持的平台 URL: {url}")
+
+    async def fetch_via_adapter(
+        self,
+        raw_input: str,
+        raw_payload: Optional[dict] = None,
+        page_cid: Optional[int] = None,
+    ) -> dict:
+        """T32.1: 通过统一 BaseSourceAdapter 插件调度解析任意学习平台来源。"""
+        adapter = resolve_adapter(raw_input)
+        if adapter is None:
+            raise ValueError(f"未找到支持该来源的适配器: {raw_input}")
+        ref = adapter.parse_ref(raw_input, page_cid=page_cid)
+        metadata = await adapter.fetch_metadata(ref)
+        segments = await adapter.extract_segments(ref, raw_payload=raw_payload)
+        return {
+            "ref": ref,
+            "metadata": metadata,
+            "segments": [
+                {
+                    "segment_index": s.segment_index,
+                    "start_time": s.start_time,
+                    "end_time": s.end_time,
+                    "raw_text": s.raw_text,
+                    "source_type": s.modality_type,
+                    "modality_type": s.modality_type,
+                    "frame_url": s.frame_url,
+                    "page_cid": s.page_cid,
+                    "confidence": s.confidence,
+                }
+                for s in segments
+            ],
+        }
 
     async def fetch_content(self, bvid: str, cid: int = None, title: str = None) -> VideoContent:
         """获取视频内容（兼容旧接口），自动降级"""
@@ -451,10 +523,147 @@ class ContentFetcher:
                 "end_time": end,
                 "raw_text": chunk,
                 "source_type": source_type,
+                "modality_type": source_type,
                 "confidence": 0.5 if seg_duration else 0.3,
             })
 
         return segments
+
+    def extract_smart_keyframes(
+        self,
+        video_path: str | Path,
+        bvid: str,
+        subtitle_segments: list[dict],
+        duration: Optional[float] = None,
+        max_frames: int = 12,
+        output_root: str | Path = "data/frames",
+    ) -> list[dict]:
+        """T09.1: 基于字幕视觉指示词 + 45 秒兜底 + 可选直方图去重的智能关键帧抽取（严格 <=12 帧）。"""
+        timestamps = select_keyframe_timestamps(
+            subtitle_segments,
+            duration_sec=float(duration or 0.0),
+            max_frames=min(max_frames, 12),
+            fallback_step_sec=45.0,
+        )
+        if not timestamps:
+            return []
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        src = Path(video_path)
+        if not ffmpeg_bin or not src.exists():
+            logger.info(f"[{bvid}] 跳过抽帧：ffmpeg_available={bool(ffmpeg_bin)}, video_exists={src.exists()}")
+            return []
+
+        out_dir = Path(output_root) / bvid
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        extracted: list[dict] = []
+        prev_hist = None
+        cv2 = None
+        try:
+            import cv2 as _cv2  # type: ignore
+            cv2 = _cv2
+        except Exception:
+            cv2 = None
+
+        for ts in timestamps[:12]:
+            sec = max(0.0, float(ts))
+            fname = f"frame_{int(round(sec))}.jpg"
+            out_file = out_dir / fname
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{sec:.2f}",
+                "-i",
+                str(src),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "4",
+                str(out_file),
+            ]
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=True,
+                )
+            except Exception as e:
+                logger.debug(f"[{bvid}] 抽取 {sec}s 关键帧失败: {e}")
+                continue
+
+            if not out_file.exists() or out_file.stat().st_size == 0:
+                continue
+
+            # 若安装 OpenCV，做相邻帧灰度直方图去重，跳过重复翻页帧
+            if cv2 is not None:
+                try:
+                    img = cv2.imread(str(out_file), cv2.IMREAD_GRAYSCALE)
+                    if img is not None:
+                        hist = cv2.calcHist([img], [0], None, [64], [0, 256])
+                        cv2.normalize(hist, hist)
+                        if prev_hist is not None:
+                            corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
+                            if corr > 0.96:
+                                out_file.unlink(missing_ok=True)
+                                continue
+                        prev_hist = hist
+                except Exception:
+                    pass
+
+            extracted.append({
+                "timestamp": sec,
+                "local_path": str(out_file),
+                "relative_key": f"frames/{bvid}/{fname}",
+            })
+            if len(extracted) >= 12:
+                break
+
+        return extracted
+
+    async def extract_ocr_segments(
+        self,
+        bvid: str,
+        keyframes: list[dict],
+        page_cid: Optional[int] = None,
+        min_text_len: int = 8,
+    ) -> list[dict]:
+        """T09.2 / T25.1: 调用华为云 OCR 识别板书/代码帧并按需上传至 OBS 私有桶。"""
+        ocr_segments: list[dict] = []
+        for idx, kf in enumerate(keyframes[:12]):
+            local_path = Path(kf["local_path"])
+            if not local_path.exists():
+                continue
+            image_bytes = local_path.read_bytes()
+            ocr_res = await multimodal_service.recognize_keyframe_ocr(image_bytes)
+            text = (ocr_res.get("text") or "").strip()
+            if not ocr_res.get("ok") or len(text) < min_text_len:
+                continue
+
+            frame_ref = kf.get("relative_key") or f"frames/{bvid}/{local_path.name}"
+            if obs_service.is_ready:
+                try:
+                    await obs_service.upload_bytes(frame_ref, image_bytes, content_type="image/jpeg")
+                except Exception as obs_err:
+                    logger.warning(f"[{bvid}] OBS 关键帧上传失败，回退本地引用: {obs_err}")
+
+            ts = float(kf.get("timestamp") or 0.0)
+            ocr_segments.append({
+                "segment_index": 1000 + idx,
+                "start_time": ts,
+                "end_time": ts + 15.0,
+                "raw_text": text,
+                "source_type": "ocr_frame",
+                "modality_type": "ocr_frame",
+                "frame_url": frame_ref,
+                "ocr_confidence": float(ocr_res.get("confidence") or 0.0),
+                "confidence": float(ocr_res.get("confidence") or 0.8),
+                "page_cid": page_cid,
+            })
+        return ocr_segments
 
     async def _try_asr(self, bvid: str, cid: int) -> Optional[str]:
         """尝试进行音频转写"""
@@ -542,10 +751,17 @@ class ContentFetcher:
             return None
 
         try:
-            text = await self.asr.transcribe_local_file(file_path)
+            # T25.2: 无字幕双通道语音转写（华为云 SIS 优先，未配置或异常时无缝降级本地离线 ASR）
+            dual_res = await multimodal_service.transcribe_with_fallback(
+                audio_path=file_path,
+                local_asr_fn=self.asr.transcribe_local_file,
+            )
+            text = dual_res.get("text") or None
             if text:
                 preview = text[:120].replace("\n", " ").strip()
-                logger.info(f"[{bvid}] Recognition ASR 成功，长度={len(text)}，预览：{preview}")
+                logger.info(
+                    f"[{bvid}] 双通道 ASR ({dual_res.get('provider')}) 成功，长度={len(text)}，预览：{preview}"
+                )
             return text
         finally:
             try:

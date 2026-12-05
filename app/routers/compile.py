@@ -515,14 +515,34 @@ async def _compile_video_task(
                 if result.get("concept_count", 0) > 0:
                     try:
                         from app.routers.collection import _sync_video_to_tree
+                        from app.models import NodeSegmentLink
+                        from app.services.memory.consolidation import sync_user_memory_delta
                         async with get_db_context() as sync_db:
                             sync_result = await _sync_video_to_tree(
                                 sync_db, bvid, sync_video_title, sync_owner_mid, session_id
                             )
                             await sync_db.commit()
-                        logger.info(f"[{bvid}] 自动同步知识树: {sync_result}")
+                            # T30.2: 视频编译落库后自动事件驱动增量刷新记忆图谱
+                            link_rows = await sync_db.execute(
+                                select(NodeSegmentLink.node_id)
+                                .where(
+                                    NodeSegmentLink.video_bvid == bvid,
+                                    NodeSegmentLink.owner_mid == sync_owner_mid,
+                                )
+                                .distinct()
+                            )
+                            affected_ids = [r[0] for r in link_rows.fetchall() if r[0]]
+                            if affected_ids:
+                                await sync_user_memory_delta(
+                                    db=sync_db,
+                                    owner_mid=sync_owner_mid,
+                                    affected_node_ids=affected_ids,
+                                    session_id=session_id,
+                                    event_type="compile",
+                                )
+                        logger.info(f"[{bvid}] 自动同步知识树并触发记忆增量同步: {sync_result}")
                     except Exception as sync_err:
-                        logger.warning(f"[{bvid}] 自动同步知识树失败: {sync_err}")
+                        logger.warning(f"[{bvid}] 自动同步知识树/记忆失败: {sync_err}")
 
         finally:
             await bili.close()

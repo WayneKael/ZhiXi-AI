@@ -24,6 +24,31 @@ MEMORY_LAYER_WORKING = "working"
 MEMORY_LAYER_SHORT = "short_term"
 MEMORY_LAYER_LONG = "long_term"
 
+# T10.1: 4 类标准教学语义关系边
+CANONICAL_SEMANTIC_EDGE_TYPES = {"prerequisite", "explains", "applies_to", "contrasts_with"}
+_SEMANTIC_EDGE_NORMALIZE_MAP = {
+    "prerequisite": "prerequisite",
+    "prerequisite_of": "prerequisite",
+    "explains": "explains",
+    "supports": "explains",
+    "applies_to": "applies_to",
+    "demonstrates": "applies_to",
+    "contrasts_with": "contrasts_with",
+    "comparison": "contrasts_with",
+}
+
+
+def normalize_edge_relation_type(raw_relation: str) -> str:
+    """将历史/变体关系名归一化到 4 类教学语义边枚举 (T10.1)。"""
+    return _SEMANTIC_EDGE_NORMALIZE_MAP.get((raw_relation or "").strip().lower(), "explains")
+
+
+def classify_edge_review_status(confidence: float, explicit_status: Optional[str] = None) -> str:
+    """置信度低于 0.7 自动标注为 pending 待人工确认；已人工确认/剔除则保留原态。"""
+    if explicit_status in ("confirmed", "rejected"):
+        return explicit_status
+    return "pending" if float(confidence or 0.0) < 0.7 else "confirmed"
+
 # 噪声节点名称模式
 NOISE_PATTERNS = [
     re.compile(r'^[a-zA-Z]{1,3}$'),           # 短英文碎片
@@ -179,18 +204,45 @@ class TreeBuilder:
                        if (n.get("confidence") or 0) < threshold
                        and n.get("review_status") != "rejected")
         core_count = sum(1 for n in qualified if n.get("_grade") == GRADE_CORE)
+        semantic_edges = self.export_semantic_edges(qualified_ids)
+        pending_edges_count = sum(1 for e in semantic_edges if e["review_status"] == "pending")
 
         return {
             "tree": tree,
+            "semantic_edges": semantic_edges,
             "stats": {
                 "total_topics": len(topics),
                 "total_nodes": total_nodes,
-                "total_edges": self.graph.edge_count(),
+                "total_edges": len(semantic_edges),
+                "pending_edges_count": pending_edges_count,
                 "low_confidence_count": low_conf,
                 "core_count": core_count,
                 "noise_filtered": noise_count,
             }
         }
+
+    def export_semantic_edges(self, allowed_node_ids: Optional[set[int]] = None) -> list[dict]:
+        """T10.1: 导出收敛为 4 类标准教学语义边且过滤 rejected 的拓扑边列表。"""
+        edges: list[dict] = []
+        for u, v, data in self.graph.graph.edges(data=True):
+            if data.get("review_status") == "rejected":
+                continue
+            if allowed_node_ids is not None and (u not in allowed_node_ids or v not in allowed_node_ids):
+                continue
+            raw_rel = str(data.get("relation_type") or "")
+            if raw_rel == "part_of":
+                continue
+            conf = float(data.get("confidence") or 0.5)
+            edges.append({
+                "source_node_id": u,
+                "target_node_id": v,
+                "relation_type": normalize_edge_relation_type(raw_rel),
+                "confidence": round(conf, 3),
+                "review_status": classify_edge_review_status(conf, data.get("review_status")),
+                "evidence_segment_id": data.get("evidence_segment_id"),
+                "evidence_video_bvid": data.get("evidence_video_bvid"),
+            })
+        return edges
 
     def _determine_topics(self, qualified: list[dict], qualified_ids: set[int]) -> list[dict]:
         """确定一级主题（按 normalized_name 去重，每个唯一主题只保留一个节点）"""
