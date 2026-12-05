@@ -13,7 +13,6 @@ import hashlib
 import hmac
 from pathlib import Path
 import time
-from typing import Optional
 from urllib.parse import quote, urlparse
 
 import httpx

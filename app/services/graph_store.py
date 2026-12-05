@@ -14,7 +14,7 @@ except ImportError:
     nx = None
     logger.warning("networkx not installed, graph features disabled")
 
-from sqlalchemy import select, delete, func, or_
+from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import KnowledgeNode, KnowledgeEdge, NodeSegmentLink

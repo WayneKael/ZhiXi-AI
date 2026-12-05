@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_context
 from app.models import (
-    FavoriteFolder, FavoriteVideo, VideoCache, UserSession,
+    FavoriteFolder, FavoriteVideo, VideoCache,
     ContentSource, VideoContent, Segment, KnowledgeNode, NodeSegmentLink,
 )
 from app.services.bilibili import BilibiliService
@@ -22,7 +22,6 @@ from app.services.asr import ASRService
 from app.services.rag import RAGService
 from app.services.extractor import KnowledgeExtractor
 from app.services.graph_store import GraphStore
-from app.services.tree_builder import TreeBuilder
 from app.services.graph_rag import GraphRAGService
 from app.config import settings
 from app.routers.auth import get_session

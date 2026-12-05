@@ -18,7 +18,6 @@ from loguru import logger
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.routers.knowledge import _load_graph_for_session, get_rag_service
 from app.services import evidence_qa
 from app.services.graph_store import GraphStore

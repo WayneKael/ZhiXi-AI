@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import re
-from typing import Any, Optional
+from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession

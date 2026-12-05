@@ -17,7 +17,6 @@ from openai import AsyncOpenAI
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.models import (
     Concept, Claim, ConceptRelation, Segment, VideoCache,
 )
@@ -117,21 +116,6 @@ def _is_noise_concept(name: str) -> bool:
     if re.match(r'^[a-zA-Z]{1,3}$', name):
         return True
     if re.match(r'^[\W_]+$', name):
-        return True
-    return False
-
-
-def _is_low_quality_transcript(text: str) -> bool:
-    """Detect ASR/music fragments that should not be used as knowledge evidence."""
-    if not text or len(text.strip()) < 40:
-        return True
-    music_marks = text.count("♪") + text.count("♫")
-    zh_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
-    ascii_words = re.findall(r"\b[a-zA-Z]+\b", text)
-    short_ascii = [w for w in ascii_words if len(w) <= 4]
-    if music_marks >= 3:
-        return True
-    if zh_chars < 20 and ascii_words and len(short_ascii) / max(len(ascii_words), 1) > 0.65:
         return True
     return False
 

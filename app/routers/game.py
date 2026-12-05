@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
-from app.database import get_db, get_db_context
+from app.database import get_db
 from app.models import (
     Claim,
     Concept,
@@ -402,15 +402,6 @@ async def _load_video_title_quiz_nodes(db: AsyncSession, session_id: str, owner_
                 },
             ))
     return nodes
-
-
-async def _get_session_graph(db: AsyncSession, session_id: Optional[str]) -> GraphStore:
-    from app.utils import resolve_owner_mid as _resolve_owner_mid
-    owner_mid = await _resolve_owner_mid(db, session_id)
-    graph = GraphStore(graph_path=settings.graph_persist_path)
-    # 知识对战只基于收藏视频
-    await graph.load_from_db(db, owner_mid=owner_mid, session_id=session_id)
-    return graph
 
 
 async def _get_quiz_nodes(db: AsyncSession, session_id: str, owner_mid: int) -> list[tuple[int, dict]]:

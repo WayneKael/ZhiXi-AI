@@ -6,8 +6,6 @@ BiliMind 知识树学习导航系统
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
-import asyncio
-import math
 import os
 import shutil
 import subprocess

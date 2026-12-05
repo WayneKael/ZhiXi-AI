@@ -18,11 +18,10 @@ from langchain_core.documents import Document
 from app.database import get_db
 from app.models import (
     ChatRequest, ChatResponse, FavoriteFolder, FavoriteVideo, VideoCache,
-    KnowledgeNode, NodeSegmentLink, Segment, _fmt_time,
+    NodeSegmentLink,
     Conversation, ChatMessage, ConversationResponse, ConversationDetailResponse,
 )
-from app.config import settings
-from app.routers.knowledge import get_rag_service, get_graph
+from app.routers.knowledge import get_rag_service
 from app.services.llm_provider import get_model_name
 from app.services.query_router import QueryRouter
 from app.services.graph_rag import GraphRAGService
@@ -31,7 +30,6 @@ from app.services.content_guard import filter_response
 router = APIRouter(prefix="/chat", tags=["对话"])
 
 _query_router: Optional[QueryRouter] = None
-_graph_rag: Optional[GraphRAGService] = None
 
 
 def _get_query_router() -> QueryRouter:
@@ -39,13 +37,6 @@ def _get_query_router() -> QueryRouter:
     if _query_router is None:
         _query_router = QueryRouter()
     return _query_router
-
-
-def _get_graph_rag() -> GraphRAGService:
-    global _graph_rag
-    if _graph_rag is None:
-        _graph_rag = GraphRAGService(get_graph())
-    return _graph_rag
 
 
 async def _load_request_graph(db: AsyncSession, session_id: Optional[str]) -> "GraphStore":
@@ -68,21 +59,6 @@ def _get_llm_client() -> OpenAI:
         api_key=api_key,
         base_url=base_url,
     )
-
-def _build_overview_messages(context: str, question: str) -> list[dict]:
-    system = (
-        "你的名字叫小映，你是知析(ZhiXi)个人视频知识导航系统的AI助手。\n"
-        "用户想要了解他们收藏夹的整体内容。自我介绍时一定要说你是小映。\n"
-        "请根据以下视频信息回答用户的问题。回答要：\n"
-        "1. 自然、友好、有条理\n"
-        "2. 可以总结、分类、提炼要点\n"
-        "3. 如果内容较多，挑选代表性的进行介绍\n\n"
-        f"收藏夹内容：\n{context}"
-    )
-    return [
-        {"role": "system", "content": system},
-        {"role": "user", "content": question},
-    ]
 
 def _build_rag_messages(context: str, question: str, community_context: str = "") -> list[dict]:
     community_block = ""
@@ -144,12 +120,6 @@ def _build_direct_messages_with_context(context: str, question: str) -> list[dic
         {"role": "system", "content": system},
         {"role": "user", "content": question},
     ]
-
-def _log_final_payload(route: str, messages: list[dict], sources: list[dict]) -> None:
-    """记录最终发送给 LLM 的内容与来源"""
-    logger.info(f"最终路由: {route}")
-    logger.info(f"最终消息: {messages}")
-    logger.info(f"最终来源数量: {len(sources)}")
 
 def _build_db_list_messages(context: str, question: str) -> list[dict]:
     """仅用标题/简介回答列表类问题"""
@@ -296,22 +266,6 @@ def _is_collection_intent(question: str) -> bool:
     """是否显式指向收藏/视频/知识库"""
     terms = ["收藏", "收藏夹", "视频", "合集", "up主", "BV", "bv", "分P", "字幕", "知识库", "入库", "同步", "向量", "检索"]
     return any(term in question for term in terms)
-
-def _is_overview_question(question: str) -> bool:
-    """概览类问题（列表或总结）"""
-    return _is_list_question(question) or _is_summary_question(question)
-
-def _route_with_rules(question: str, is_collection_intent: bool, related: bool) -> str:
-    """规则路由兜底"""
-    if _is_general_question(question) and not is_collection_intent:
-        return "direct"
-    if _is_list_question(question):
-        return "db_list"
-    if _is_summary_question(question):
-        return "db_content"
-    if not related and not is_collection_intent:
-        return "direct"
-    return "vector"
 
 def _route_with_llm(question: str) -> tuple[Optional[str], str]:
     """使用 LLM 进行路由判断"""

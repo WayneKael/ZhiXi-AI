@@ -1,32 +1,15 @@
 """Memory API with study log tracking - owner-aware + favorites-only filtering"""
 from fastapi import APIRouter, Query, Depends
-import datetime
 from typing import Optional
-from sqlalchemy import select, text, func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.models import KnowledgeEdge, KnowledgeNode, UserCollection, MemoryNode, MemoryEdge, NodeSegmentLink
+from app.models import KnowledgeEdge, KnowledgeNode, MemoryNode, MemoryEdge, NodeSegmentLink
 from app.services.tree_builder import _is_noise_name
-from app.utils import resolve_owner_mid, require_owner_mid, get_favorite_bvids
+from app.utils import require_owner_mid, get_favorite_bvids
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
-
-
-async def _get_owner_mid(db: AsyncSession, session_id: Optional[str]) -> Optional[int]:
-    if session_id == "demo_session":
-        return 0
-    owner_mid = await resolve_owner_mid(db, session_id)
-    if owner_mid is not None or not session_id:
-        return owner_mid
-    result = await db.execute(
-        select(UserCollection.owner_mid).where(
-            UserCollection.session_id == session_id,
-            UserCollection.owner_mid.is_not(None),
-        ).limit(1)
-    )
-    row = result.first()
-    return row[0] if row else None
 
 
 async def _get_current_tree_node_ids(db: AsyncSession, owner_mid: Optional[int]) -> set[int]:

@@ -8,7 +8,6 @@ BiliMind 记忆系统 — 记忆存储引擎
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 from datetime import datetime, timezone
@@ -16,19 +15,16 @@ from typing import Optional
 
 from loguru import logger
 import networkx as nx
-from sqlalchemy import select, func, update, delete
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.services.memory.forgetting import (
     memory_strength,
     reinforce_memory,
     determine_memory_layer,
 )
 from app.services.memory.models import (
-    MemoryType,
     MemoryLayer,
-    MemoryEvidence,
     MemoryStatsResponse,
 )
 

@@ -8,11 +8,10 @@ import re
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from openai import AsyncOpenAI, OpenAI
+from openai import OpenAI
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.models import Claim, Concept, Segment, VideoCache, _fmt_time
 from app.services.huawei_obs import obs_service
 from app.services.llm_provider import get_model_name
@@ -322,12 +321,6 @@ def _get_llm_client() -> OpenAI:
     from app.services.llm_provider import get_llm_config
     api_key, base_url, _model = get_llm_config()
     return OpenAI(api_key=api_key, base_url=base_url)
-
-
-def _get_async_llm_client() -> AsyncOpenAI:
-    from app.services.llm_provider import get_llm_config
-    api_key, base_url, _model = get_llm_config()
-    return AsyncOpenAI(api_key=api_key, base_url=base_url)
 
 
 async def _retrieve_evidence(

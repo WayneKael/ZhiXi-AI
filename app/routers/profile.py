@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from app.database import get_db
 from app.models import (
     SRSRecord, GameScore, MemoryNode, KnowledgeNode, KnowledgeEdge,
-    Concept, UserCollection, FavoriteFolder, VideoCache, QuestionAttempt,
+    UserCollection, FavoriteFolder, VideoCache, QuestionAttempt,
 )
 from app.utils import resolve_owner_mid, require_owner_mid
 

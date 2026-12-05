@@ -9,9 +9,6 @@ BiliMind 记忆系统 — 记忆合并与冲突检测
 """
 from __future__ import annotations
 
-import asyncio
-import json
-import math
 import re
 from datetime import datetime, timezone
 from typing import Optional
@@ -21,11 +18,9 @@ from openai import AsyncOpenAI
 from sqlalchemy import select, delete, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.services.memory.models import (
     MemoryType,
     MemoryLayer,
-    MemoryEvidence,
     ConflictReport,
     MemoryConsolidationResult,
 )

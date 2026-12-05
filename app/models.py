@@ -5,8 +5,6 @@ BiliMind 知识树学习导航系统
 """
 from sqlalchemy import Column, Integer, Float, String, Text, DateTime, Boolean, JSON, ForeignKey, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import sessionmaker
 from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel
