@@ -37,9 +37,7 @@ from app.config import settings
 router = APIRouter(prefix="/game", tags=["知识游戏"])
 
 CHALLENGE_TTL_SECONDS = 7200
-recent_challenge_topics: dict[str, list[str]] = {}
-recent_challenge_nodes: dict[str, list[int]] = {}
-recent_challenge_names: dict[str, list[str]] = {}
+RECENT_DEDUP_TTL_SECONDS = 86400
 
 
 def _challenge_store_key(challenge_id: str) -> str:
@@ -48,6 +46,10 @@ def _challenge_store_key(challenge_id: str) -> str:
 
 def _challenge_meta_key(challenge_id: str) -> str:
     return f"zhixi:challenge_meta:{challenge_id}"
+
+
+def _recent_store_key(owner_mid: int) -> str:
+    return f"zhixi:game:recent:{owner_mid}"
 
 
 _VARIANT_TEMPLATES = [
@@ -75,6 +77,7 @@ async def _find_remediation_context(
                 KnowledgeEdge.target_node_id == node_id,
                 KnowledgeEdge.owner_mid == owner_mid,
                 KnowledgeEdge.relation_type.in_(("prerequisite", "prerequisite_of")),
+                (KnowledgeEdge.review_status.is_(None)) | (KnowledgeEdge.review_status != "rejected"),
             )
             .limit(1)
         )
@@ -149,24 +152,6 @@ def _compute_srs_quality(is_correct: bool, hint_level_used: int) -> int:
     return 3
 
 
-def _remember_topic(session_id: str, topic_key: str) -> None:
-    recent = recent_challenge_topics.setdefault(session_id, [])
-    recent.append(topic_key)
-    del recent[:-5]
-
-
-def _remember_node(session_id: str, node_id: int) -> None:
-    recent = recent_challenge_nodes.setdefault(session_id, [])
-    recent.append(node_id)
-    del recent[:-80]
-
-
-def _remember_name(session_id: str, name: str) -> None:
-    recent = recent_challenge_names.setdefault(session_id, [])
-    recent.append(name)
-    del recent[:-30]
-
-
 BAD_NAME_FRAGMENTS = {
     "为什么", "怎么", "然后", "这个", "那个", "这里", "那里", "我们", "你们",
     "其实", "就是", "所以", "但是", "因为", "而这", "总", "大家", "东西",
@@ -228,12 +213,18 @@ def _quiz_topic_key(data: dict) -> str:
     return "general"
 
 
-def _choose_quiz_node(nodes: list[tuple[int, dict]], session_id: str) -> tuple[int, dict]:
-    recent_nodes = set(recent_challenge_nodes.get(session_id, []))
+# T29.3: 近期出题去重统一迁入 state_store，消除模块级可变全局字典
+async def _choose_quiz_node(nodes: list[tuple[int, dict]], owner_mid: int) -> tuple[int, dict]:
+    state = await state_store.get_json(_recent_store_key(owner_mid)) or {
+        "topics": [],
+        "nodes": [],
+        "names": [],
+    }
+    recent_nodes = set(state.get("nodes") or [])
     fresh_nodes = [(nid, data) for nid, data in nodes if nid not in recent_nodes]
     if len(fresh_nodes) >= 4:
         nodes = fresh_nodes
-    recent_names = set(recent_challenge_names.get(session_id, []))
+    recent_names = set(state.get("names") or [])
     fresh_names = [(nid, data) for nid, data in nodes if str(data.get("name") or "").strip() not in recent_names]
     if len(fresh_names) >= 4:
         nodes = fresh_names
@@ -242,13 +233,20 @@ def _choose_quiz_node(nodes: list[tuple[int, dict]], session_id: str) -> tuple[i
     for nid, data in nodes:
         buckets.setdefault(_quiz_topic_key(data), []).append((nid, data))
 
-    recent = set(recent_challenge_topics.get(session_id, [])[-3:])
-    available_keys = [key for key in buckets if key not in recent] or list(buckets.keys())
+    recent_topics = list(state.get("topics") or [])
+    recent_topic_set = set(recent_topics[-3:])
+    available_keys = [key for key in buckets if key not in recent_topic_set] or list(buckets.keys())
     topic_key = random.choice(available_keys)
-    _remember_topic(session_id, topic_key)
     chosen = random.choice(buckets[topic_key])
-    _remember_node(session_id, chosen[0])
-    _remember_name(session_id, str(chosen[1].get("name") or "").strip())
+
+    topics_updated = (recent_topics + [topic_key])[-5:]
+    nodes_updated = (list(state.get("nodes") or []) + [chosen[0]])[-80:]
+    names_updated = (list(state.get("names") or []) + [str(chosen[1].get("name") or "").strip()])[-30:]
+    await state_store.set_json(
+        _recent_store_key(owner_mid),
+        {"topics": topics_updated, "nodes": nodes_updated, "names": names_updated},
+        ttl_seconds=RECENT_DEDUP_TTL_SECONDS,
+    )
     return chosen
 
 
@@ -486,7 +484,7 @@ async def get_challenge(
             raise HTTPException(status_code=404, detail="指定考点不存在或无权访问")
         target_id, target_data = matched[0]
     else:
-        target_id, target_data = _choose_quiz_node(nodes, session_id)
+        target_id, target_data = await _choose_quiz_node(nodes, owner_mid=owner_mid)
 
     target_name = str(target_data.get("name", "")).strip()
     correct_def = str(target_data.get("definition", "")).strip()

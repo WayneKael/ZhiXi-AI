@@ -888,18 +888,24 @@ async def compile_video(
 
     await db.flush()
 
-    # 写入新 Segment 记录
+    # 写入新 Segment 记录（完整落库多模态字段 T08.1）
     segment_records = []
     for seg in segments_data:
+        src_type = seg.get("source_type", "subtitle")
+        modality = seg.get("modality_type") or (src_type if src_type in REAL_CONTENT_SOURCE_TYPES else "subtitle")
         record = Segment(
             video_bvid=bvid,
-            page_cid=page_cid,
+            page_cid=seg.get("page_cid", page_cid),
             segment_index=seg["segment_index"],
             start_time=seg.get("start_time"),
             end_time=seg.get("end_time"),
             raw_text=seg["raw_text"],
             cleaned_text=seg["raw_text"],
-            source_type=seg.get("source_type", "unknown"),
+            source_type=src_type,
+            modality_type=modality,
+            frame_url=seg.get("frame_url"),
+            ocr_confidence=seg.get("ocr_confidence"),
+            compiler_version="v2.1-strict",
             confidence=seg.get("confidence", 0.5),
             extraction_status="pending",
             session_id=session_id,
@@ -1103,6 +1109,7 @@ async def compile_video(
             return False
         existing_edge = await db.execute(
             select(KnowledgeEdge).where(
+                KnowledgeEdge.owner_mid == owner_mid,
                 KnowledgeEdge.source_node_id == source_id,
                 KnowledgeEdge.target_node_id == target_id,
                 KnowledgeEdge.relation_type == relation_type,
@@ -1110,6 +1117,7 @@ async def compile_video(
         )
         if existing_edge.scalars().first():
             return False
+        edge_review_status = "pending" if float(confidence or 0.0) < 0.7 else "confirmed"
         db.add(
             KnowledgeEdge(
                 source_node_id=source_id,
@@ -1117,6 +1125,7 @@ async def compile_video(
                 relation_type=relation_type,
                 weight=weight,
                 confidence=confidence,
+                review_status=edge_review_status,
                 evidence_segment_id=evidence_segment_id,
                 evidence_video_bvid=bvid,
                 session_id=session_id,
@@ -1130,6 +1139,7 @@ async def compile_video(
             return False
         existing_link = await db.execute(
             select(NodeSegmentLink).where(
+                NodeSegmentLink.owner_mid == owner_mid,
                 NodeSegmentLink.node_id == node_id,
                 NodeSegmentLink.segment_id == segment_id,
                 NodeSegmentLink.video_bvid == bvid,

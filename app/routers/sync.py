@@ -17,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.models import Conversation, LearningProgress, SRSRecord, UserPreference
+from app.models import Conversation, KnowledgeNode, LearningProgress, SRSRecord, UserPreference
 from app.utils import require_owner_mid
 
 router = APIRouter(prefix="/sync", tags=["多端同步"])
@@ -129,9 +129,13 @@ async def get_sync_snapshot(
     pref = pref_res.scalar_one_or_none()
 
     due_count = await db.scalar(
-        select(func.count())
+        select(func.count(func.distinct(SRSRecord.node_id)))
         .select_from(SRSRecord)
-        .where(SRSRecord.session_id == session_id, SRSRecord.next_review_date <= now)
+        .join(KnowledgeNode, KnowledgeNode.id == SRSRecord.node_id)
+        .where(
+            KnowledgeNode.owner_mid == owner_mid,
+            SRSRecord.next_review_date <= now,
+        )
     ) or 0
 
     return {

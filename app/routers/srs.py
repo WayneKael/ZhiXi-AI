@@ -90,6 +90,17 @@ async def due_reviews(
         seeded = await _seed_srs_from_graph(db, session_id, owner_mid=owner_mid)
         if seeded:
             items = await get_due_reviews(db, session_id)
+    if items:
+        try:
+            from app.services.buddy_protocol import buddy_manager
+            await buddy_manager.emit_event(
+                owner_mid=owner_mid,
+                event="SRS_DUE_LOADED",
+                speech_text=f"今天有 {len(items)} 个知识点待复习，趁热打铁巩固一下吧！",
+                action_payload={"due_count": len(items)},
+            )
+        except Exception:
+            pass
     return {"items": items, "count": len(items)}
 
 

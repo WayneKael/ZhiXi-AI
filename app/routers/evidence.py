@@ -181,6 +181,25 @@ async def evidence_ask(request: EvidenceAskRequest, db: AsyncSession = Depends(g
             source_id=request.bvid,
             page_cid=request.page_cid,
         )
+        # T19.1: 广播 EVIDENCE_LOCATED / EVIDENCE_INSUFFICIENT 真实业务事件 (C11)
+        try:
+            from app.services.buddy_protocol import buddy_manager
+            if grounding_status == "insufficient":
+                await buddy_manager.emit_event(
+                    owner_mid=owner_mid,
+                    event="EVIDENCE_INSUFFICIENT",
+                    speech_text="当前课程资料未覆盖该问题，已诚实拒答避免编造。",
+                    action_payload={"conversation_id": conv_id},
+                )
+            else:
+                await buddy_manager.emit_event(
+                    owner_mid=owner_mid,
+                    event="EVIDENCE_LOCATED",
+                    speech_text=f"已定位 {len(evidence_list)} 条课程原片证据，点击角标即可秒级跳播。",
+                    action_payload={"conversation_id": conv_id, "evidence_count": len(evidence_list)},
+                )
+        except Exception:
+            pass
         return EvidenceAskResponse(
             answer=result.get("answer", ""),
             evidence=evidence_list,
@@ -246,48 +265,73 @@ async def evidence_ask_stream(request: EvidenceAskRequest, db: AsyncSession = De
         answer_parts: list[str] = []
         parsed_evidence: list[dict] = []
         grounding_status = "grounded"
+        stream_failed = False
 
-        for chunk in inner_gen:
-            if "[[EVIDENCE_JSON]]" in chunk:
-                before, after = chunk.split("[[EVIDENCE_JSON]]", 1)
-                if before:
-                    answer_parts.append(before)
-                try:
-                    payload = json.loads(after.strip())
-                    parsed_evidence = payload.get("evidence") or []
-                    grounding_status = payload.get("grounding_status") or (
-                        "grounded" if parsed_evidence else "insufficient"
-                    )
-                    payload["conversation_id"] = conv_id
-                    payload["grounding_status"] = grounding_status
-                    chunk = f"{before}[[EVIDENCE_JSON]]{json.dumps(payload, ensure_ascii=False)}"
-                except Exception:
-                    pass
-            else:
-                answer_parts.append(chunk)
-            yield chunk
+        try:
+            for chunk in inner_gen:
+                if "[[EVIDENCE_JSON]]" in chunk:
+                    before, after = chunk.split("[[EVIDENCE_JSON]]", 1)
+                    if before:
+                        answer_parts.append(before)
+                    try:
+                        payload = json.loads(after.strip())
+                        parsed_evidence = payload.get("evidence") or []
+                        grounding_status = payload.get("grounding_status") or (
+                            "grounded" if parsed_evidence else "insufficient"
+                        )
+                        payload["conversation_id"] = conv_id
+                        payload["grounding_status"] = grounding_status
+                        chunk = f"{before}[[EVIDENCE_JSON]]{json.dumps(payload, ensure_ascii=False)}"
+                    except Exception:
+                        pass
+                else:
+                    answer_parts.append(chunk)
+                yield chunk
+        except Exception as stream_err:
+            stream_failed = True
+            logger.error(f"[EvidenceQA] 流式传输中断: {stream_err}")
+            err_payload = {
+                "evidence": [],
+                "concept_count": 0,
+                "grounding_status": "insufficient",
+                "conversation_id": conv_id,
+                "error": "stream_interrupted",
+            }
+            yield f"\n[[EVIDENCE_JSON]]{json.dumps(err_payload, ensure_ascii=False)}"
 
         full_answer = "".join(answer_parts).strip()
-        try:
-            async with get_db_context() as save_db:
-                save_db.add(
-                    ChatMessage(
-                        conversation_id=conv_id,
-                        session_id=request.session_id,
-                        owner_mid=owner_mid,
-                        role="assistant",
-                        content=full_answer,
-                        sources_json=parsed_evidence,
-                        evidence_json=parsed_evidence,
-                        grounding_status=grounding_status,
+        if full_answer and not stream_failed:
+            try:
+                async with get_db_context() as save_db:
+                    save_db.add(
+                        ChatMessage(
+                            conversation_id=conv_id,
+                            session_id=request.session_id,
+                            owner_mid=owner_mid,
+                            role="assistant",
+                            content=full_answer,
+                            sources_json=parsed_evidence,
+                            evidence_json=parsed_evidence,
+                            grounding_status=grounding_status,
+                        )
                     )
+                    c_row = await save_db.get(Conversation, conv_id)
+                    if c_row:
+                        c_row.updated_at = datetime.utcnow()
+                    await save_db.commit()
+            except Exception as save_err:
+                logger.warning(f"[EvidenceQA] 流式历史落库失败: {save_err}")
+            try:
+                from app.services.buddy_protocol import buddy_manager
+                ev_name = "EVIDENCE_INSUFFICIENT" if grounding_status == "insufficient" else "EVIDENCE_LOCATED"
+                await buddy_manager.emit_event(
+                    owner_mid=owner_mid,
+                    event=ev_name,
+                    speech_text="证据定位完成" if ev_name == "EVIDENCE_LOCATED" else "课程资料未覆盖该问题",
+                    action_payload={"conversation_id": conv_id, "evidence_count": len(parsed_evidence)},
                 )
-                c_row = await save_db.get(Conversation, conv_id)
-                if c_row:
-                    c_row.updated_at = datetime.utcnow()
-                await save_db.commit()
-        except Exception as save_err:
-            logger.warning(f"[EvidenceQA] 流式历史落库失败: {save_err}")
+            except Exception:
+                pass
 
     return StreamingResponse(persisting_stream(), media_type="text/plain; charset=utf-8")
 

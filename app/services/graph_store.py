@@ -14,7 +14,7 @@ except ImportError:
     nx = None
     logger.warning("networkx not installed, graph features disabled")
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import KnowledgeNode, KnowledgeEdge, NodeSegmentLink
@@ -113,12 +113,32 @@ class GraphStore:
         return results
 
     def get_prerequisites(self, node_id: int) -> list[dict]:
-        """获取前置知识（被 prerequisite_of 关系指向本节点的源节点）"""
-        return self.get_neighbors(node_id, relation_type="prerequisite_of", direction="in")
+        """获取前置知识（兼容 prerequisite 与 prerequisite_of 两种规范边类型）"""
+        merged = (
+            self.get_neighbors(node_id, relation_type="prerequisite", direction="in")
+            + self.get_neighbors(node_id, relation_type="prerequisite_of", direction="in")
+        )
+        seen: set[int] = set()
+        unique: list[dict] = []
+        for item in merged:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                unique.append(item)
+        return unique
 
     def get_successors(self, node_id: int) -> list[dict]:
-        """获取后续知识（本节点通过 prerequisite_of 关系指向的目标节点）"""
-        return self.get_neighbors(node_id, relation_type="prerequisite_of", direction="out")
+        """获取后续知识（兼容 prerequisite 与 prerequisite_of 两种规范边类型）"""
+        merged = (
+            self.get_neighbors(node_id, relation_type="prerequisite", direction="out")
+            + self.get_neighbors(node_id, relation_type="prerequisite_of", direction="out")
+        )
+        seen: set[int] = set()
+        unique: list[dict] = []
+        for item in merged:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                unique.append(item)
+        return unique
 
     def get_related(self, node_id: int) -> list[dict]:
         """获取相关节点（related_to/co_occurrence 关系，双向）"""
@@ -283,8 +303,12 @@ class GraphStore:
 
         self.graph.clear()
 
-        node_query = select(KnowledgeNode)
-        edge_query = select(KnowledgeEdge)
+        node_query = select(KnowledgeNode).where(
+            or_(KnowledgeNode.review_status.is_(None), KnowledgeNode.review_status != "rejected")
+        )
+        edge_query = select(KnowledgeEdge).where(
+            or_(KnowledgeEdge.review_status.is_(None), KnowledgeEdge.review_status != "rejected")
+        )
 
         # 数据隔离：owner_mid 优先，session_id 为 fallback
         # demo 用户 (owner_mid=0) 使用 session_id 过滤（因为 historic 数据边可能无 owner_mid）
@@ -323,14 +347,16 @@ class GraphStore:
 
         edges_result = await db.execute(edge_query)
         for edge in edges_result.scalars().all():
-            self.graph.add_edge(edge.source_node_id, edge.target_node_id, **{
-                "relation_type": edge.relation_type or "related_to",
-                "weight": edge.weight if edge.weight is not None else 1.0,
-                "confidence": edge.confidence if edge.confidence is not None else 0.5,
-                "evidence_segment_id": edge.evidence_segment_id,
-                "evidence_video_bvid": edge.evidence_video_bvid,
-                "edge_id": edge.id,
-            })
+            if edge.source_node_id in self.graph and edge.target_node_id in self.graph:
+                self.graph.add_edge(edge.source_node_id, edge.target_node_id, **{
+                    "relation_type": edge.relation_type or "related_to",
+                    "weight": edge.weight if edge.weight is not None else 1.0,
+                    "confidence": edge.confidence if edge.confidence is not None else 0.5,
+                    "review_status": edge.review_status or "confirmed",
+                    "evidence_segment_id": edge.evidence_segment_id,
+                    "evidence_video_bvid": edge.evidence_video_bvid,
+                    "edge_id": edge.id,
+                })
 
         logger.info(f"Graph loaded from DB: {self.graph.number_of_nodes()} nodes, {self.graph.number_of_edges()} edges"
                     f" (owner_mid={owner_mid}, session_id={'set' if session_id else 'none'})")
@@ -408,9 +434,10 @@ class GraphStore:
             logger.info(f"Graph (favorites): no nodes linked to favorited videos")
             return
 
-        # 3. 加载节点
+        # 3. 加载节点（排除 rejected 节点）
         node_query = select(KnowledgeNode).where(
-            KnowledgeNode.id.in_(favorite_node_ids)
+            KnowledgeNode.id.in_(favorite_node_ids),
+            or_(KnowledgeNode.review_status.is_(None), KnowledgeNode.review_status != "rejected"),
         )
         if owner_mid != 0:
             node_query = node_query.where(KnowledgeNode.owner_mid == owner_mid)
@@ -432,24 +459,26 @@ class GraphStore:
                 "review_status": node.review_status or "auto",
             })
 
-        # 4. 加载边（只加载两端都在 favorite_node_ids 中的边）
+        # 4. 加载边（只加载两端都在图内且未被标记 rejected 的边 T10.1）
         edge_query = select(KnowledgeEdge).where(
             KnowledgeEdge.source_node_id.in_(favorite_node_ids),
             KnowledgeEdge.target_node_id.in_(favorite_node_ids),
+            or_(KnowledgeEdge.review_status.is_(None), KnowledgeEdge.review_status != "rejected"),
         )
         if owner_mid != 0:
             edge_query = edge_query.where(KnowledgeEdge.owner_mid == owner_mid)
-        # demo user: edges may have NULL owner_mid historically
         edges_result = await db.execute(edge_query)
         for edge in edges_result.scalars().all():
-            self.graph.add_edge(edge.source_node_id, edge.target_node_id, **{
-                "relation_type": edge.relation_type or "related_to",
-                "weight": edge.weight if edge.weight is not None else 1.0,
-                "confidence": edge.confidence if edge.confidence is not None else 0.5,
-                "evidence_segment_id": edge.evidence_segment_id,
-                "evidence_video_bvid": edge.evidence_video_bvid,
-                "edge_id": edge.id,
-            })
+            if edge.source_node_id in self.graph and edge.target_node_id in self.graph:
+                self.graph.add_edge(edge.source_node_id, edge.target_node_id, **{
+                    "relation_type": edge.relation_type or "related_to",
+                    "weight": edge.weight if edge.weight is not None else 1.0,
+                    "confidence": edge.confidence if edge.confidence is not None else 0.5,
+                    "review_status": edge.review_status or "confirmed",
+                    "evidence_segment_id": edge.evidence_segment_id,
+                    "evidence_video_bvid": edge.evidence_video_bvid,
+                    "edge_id": edge.id,
+                })
 
         logger.info(
             f"Graph loaded (favorites only): {self.graph.number_of_nodes()} nodes, "
@@ -488,14 +517,15 @@ class GraphStore:
         return node
 
     async def sync_edge_to_db(self, db: AsyncSession, src_id: int, tgt_id: int, attrs: dict) -> KnowledgeEdge:
-        """同步单条边到 SQLite"""
-        result = await db.execute(
-            select(KnowledgeEdge).where(
-                KnowledgeEdge.source_node_id == src_id,
-                KnowledgeEdge.target_node_id == tgt_id,
-                KnowledgeEdge.relation_type == attrs.get("relation_type", "related_to"),
-            )
+        """同步单条边到数据库（按 owner_mid 隔离 + 低置信度自动标 pending）"""
+        stmt = select(KnowledgeEdge).where(
+            KnowledgeEdge.source_node_id == src_id,
+            KnowledgeEdge.target_node_id == tgt_id,
+            KnowledgeEdge.relation_type == attrs.get("relation_type", "related_to"),
         )
+        if attrs.get("owner_mid") is not None:
+            stmt = stmt.where(KnowledgeEdge.owner_mid == attrs.get("owner_mid"))
+        result = await db.execute(stmt)
         existing = result.scalar_one_or_none()
 
         if existing:
@@ -503,12 +533,14 @@ class GraphStore:
             existing.confidence = max(existing.confidence, attrs.get("confidence", 0.5))
             return existing
 
+        conf = float(attrs.get("confidence", 0.5))
         edge = KnowledgeEdge(
             source_node_id=src_id,
             target_node_id=tgt_id,
             relation_type=attrs.get("relation_type", "related_to"),
             weight=attrs.get("weight", 1.0),
-            confidence=attrs.get("confidence", 0.5),
+            confidence=conf,
+            review_status=attrs.get("review_status") or ("pending" if conf < 0.7 else "confirmed"),
             evidence_segment_id=attrs.get("evidence_segment_id"),
             evidence_video_bvid=attrs.get("evidence_video_bvid"),
             session_id=attrs.get("session_id"),

@@ -153,6 +153,25 @@ async def _save_compile_job(
     else:
         async with get_db_context() as session:
             await _upsert(session)
+
+    # T19.1: 同步广播 COMPILE_PROGRESS 学伴事件 (C11)
+    try:
+        from app.services.buddy_protocol import buddy_manager
+        await buddy_manager.emit_event(
+            owner_mid=owner_mid,
+            event="COMPILE_PROGRESS",
+            speech_text=message,
+            action_payload={
+                "task_id": task_id,
+                "bvid": source_id,
+                "stage": stage,
+                "status": status,
+                "progress": progress,
+                "error_code": error_code,
+            },
+        )
+    except Exception:
+        pass
     return payload
 
 
@@ -601,7 +620,7 @@ async def stream_compile_status(
 @router.get("/result/{bvid}")
 async def get_compile_result(
     bvid: str,
-    session_id: str = Query(..., description="会话ID"),
+    session_id: Optional[str] = Query(None, description="会话ID"),
     page_cid: Optional[int] = Query(None, description="分P cid，用于分集结果过滤"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -611,36 +630,45 @@ async def get_compile_result(
     返回 Concept-Claim-Evidence 结构 + 时间轴密度 + 前置关系
     page_cid 可选，用于分集编译时只返回该分集的结果
     """
-    owner_mid = await _resolve_owner_mid(db, session_id) if session_id else None
+    owner_mid = await require_owner_mid(db, session_id)
     is_page = bool(page_cid)
 
-    # 获取视频信息
-    vc_query = select(VideoCache).where(VideoCache.bvid == bvid)
-    if owner_mid is not None:
-        vc_query = vc_query.where(VideoCache.owner_mid == owner_mid)
-    vc_result = await db.execute(vc_query)
+    # 获取视频元信息（VideoCache 按 bvid 共享，不可误用 UP 主 owner_mid 过滤）
+    vc_result = await db.execute(select(VideoCache).where(VideoCache.bvid == bvid))
     video_cache = vc_result.scalars().first()
 
-    # 如果 VideoCache 不存在，视频未编译 → 返回 404
-    if not video_cache:
+    # 校验当前用户是否已编译该视频或拥有该视频记录
+    has_user_seg = await db.scalar(
+        select(func.count()).select_from(Segment).where(
+            Segment.video_bvid == bvid,
+            Segment.owner_mid == owner_mid,
+        )
+    )
+    has_user_claim = await db.scalar(
+        select(func.count()).select_from(Claim).where(
+            Claim.video_bvid == bvid,
+            Claim.owner_mid == owner_mid,
+        )
+    )
+    if not video_cache or (
+        not has_user_seg
+        and not has_user_claim
+        and video_cache.data_owner_mid != owner_mid
+    ):
         raise HTTPException(status_code=404, detail="视频未编译，请先编译")
 
     video_title = video_cache.title or "未知标题"
     video_duration = video_cache.duration
 
-    # 获取 Concepts（全局共享，不过滤 page_cid）
-    concept_query = select(Concept)
-    if owner_mid is not None:
-        concept_query = concept_query.where(Concept.owner_mid == owner_mid)
-    concept_rows = await db.execute(concept_query)
+    # 获取当前用户的 Concepts（严格按 owner_mid 隔离）
+    concept_rows = await db.execute(select(Concept).where(Concept.owner_mid == owner_mid))
     all_concepts = concept_rows.scalars().all()
 
-    # 获取与此视频关联的 Claims（按 page_cid 过滤）
-    # 分集请求必须严格按 page_cid 返回，不能回退到整集/其他分集数据。
-    # 否则合集里未编译的子视频会显示成第一集或上一集的内容。
-    claim_query = select(Claim).where(Claim.video_bvid == bvid)
-    if owner_mid is not None:
-        claim_query = claim_query.where(Claim.owner_mid == owner_mid)
+    # 获取当前用户此视频关联的 Claims（按 page_cid 过滤）
+    claim_query = select(Claim).where(
+        Claim.video_bvid == bvid,
+        Claim.owner_mid == owner_mid,
+    )
     if is_page:
         claim_query = claim_query.where(Claim.page_cid == page_cid)
         claim_rows = await db.execute(claim_query)
@@ -716,6 +744,8 @@ async def get_compile_result(
             "end": seg.end_time,
             "density": seg.knowledge_density or 0.0,
             "is_peak": seg.is_peak or False,
+            "modality_type": seg.modality_type or seg.source_type or "subtitle",
+            "frame_url": seg.frame_url,
         }
         if seg_concept_names:
             entry["concepts"] = seg_concept_names

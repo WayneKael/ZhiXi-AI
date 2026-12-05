@@ -11,6 +11,7 @@
 
 数据聚合自 SRS / Game / Memory / Favorites / Knowledge 五大模块。
 """
+from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Depends
 from sqlalchemy import select, func
@@ -53,12 +54,14 @@ def _score_to_label(score: float) -> str:
 
 @router.get("")
 async def get_profile(
-    session_id: str = Query(..., description="会话ID"),
+    session_id: Optional[str] = Query(None, description="会话ID"),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取 6 维学生画像"""
+    """获取 6 维学生画像（强制多租户鉴权与严格数据隔离）"""
 
-    owner_mid = await resolve_owner_mid(db, session_id)
+    owner_mid = await require_owner_mid(db, session_id)
+    assert session_id is not None
+    now = datetime.utcnow()
 
     # === 维度1: 知识掌握度 (SRS SM-2) ===
     srs_query = select(SRSRecord).where(SRSRecord.session_id == session_id)
@@ -70,7 +73,9 @@ async def get_profile(
         avg_ef = sum(r.easiness_factor or 2.5 for r in srs_records) / total_tracked
         avg_repetitions = sum(r.repetitions or 0 for r in srs_records) / total_tracked
         mastered = sum(1 for r in srs_records if (r.interval_days or 0) > 21)
-        due_today = sum(1 for r in srs_records if r.next_review_date is not None)
+        due_today = sum(
+            1 for r in srs_records if r.next_review_date is not None and r.next_review_date <= now
+        )
         mastery_score = min(1.0, (avg_ef / 3.0) * 0.6 + (mastered / max(total_tracked, 1)) * 0.4)
     else:
         avg_ef = 2.5
@@ -80,21 +85,19 @@ async def get_profile(
         mastery_score = 0.0
 
     # === 维度2: 学习活跃度 ===
-    vc_query = select(func.count()).select_from(VideoCache)
-    if owner_mid is not None and owner_mid != 0:
-        vc_query = vc_query.where(VideoCache.data_owner_mid == owner_mid)
-    elif owner_mid == 0:
-        vc_query = vc_query.where(VideoCache.data_owner_mid == 0)
+    vc_query = select(func.count()).select_from(VideoCache).where(
+        VideoCache.data_owner_mid == owner_mid
+    )
     compiled_count = await db.scalar(vc_query) or 0
 
-    coll_query = select(func.count()).select_from(UserCollection)
-    if owner_mid is not None:
-        coll_query = coll_query.where(UserCollection.owner_mid == owner_mid)
+    coll_query = select(func.count()).select_from(UserCollection).where(
+        UserCollection.owner_mid == owner_mid
+    )
     collection_count = await db.scalar(coll_query) or 0
 
-    mem_query = select(func.count()).select_from(MemoryNode)
-    if owner_mid is not None:
-        mem_query = mem_query.where(MemoryNode.owner_mid == owner_mid)
+    mem_query = select(func.count()).select_from(MemoryNode).where(
+        MemoryNode.owner_mid == owner_mid
+    )
     memory_count = await db.scalar(mem_query) or 0
 
     # 活跃度: 编译+收藏+记忆的综合
@@ -102,10 +105,8 @@ async def get_profile(
     if compiled_count + collection_count + memory_count == 0:
         activity_raw = 0.0
 
-    # === 维度3: 兴趣偏好 ===
-    ff_query = select(FavoriteFolder)
-    if owner_mid == 0:
-        ff_query = ff_query.where(FavoriteFolder.session_id == session_id)
+    # === 维度3: 兴趣偏好（始终按 session_id 隔离，杜绝跨用户收藏夹标题泄漏） ===
+    ff_query = select(FavoriteFolder).where(FavoriteFolder.session_id == session_id)
     ff_result = await db.execute(ff_query)
     folders = ff_result.scalars().all()
 
@@ -335,29 +336,29 @@ async def get_evaluation_report(
     赛题需求五：实时跟踪→多维度评估→动态调整学习方案
     """
     # 获取画像数据
+    owner_mid = await require_owner_mid(db, session_id)
     profile_data = await get_profile(session_id, db)
-    owner_mid = await resolve_owner_mid(db, session_id)
 
     # === 薄弱知识点识别 ===
     weak_concepts = []
-    if owner_mid is not None:
-        srs_result = await db.execute(
-            select(SRSRecord, KnowledgeNode).join(
-                KnowledgeNode, SRSRecord.node_id == KnowledgeNode.id
-            ).where(
-                SRSRecord.session_id == session_id,
-                SRSRecord.easiness_factor < 2.0,
-            ).order_by(SRSRecord.easiness_factor).limit(10)
-        )
-        for srs, kn in srs_result.fetchall():
-            weak_concepts.append({
-                "node_id": kn.id,
-                "name": kn.name,
-                "easiness_factor": round(srs.easiness_factor or 0, 2),
-                "interval_days": round(srs.interval_days or 0, 1),
-                "repetitions": srs.repetitions or 0,
-                "url": f"/tree/node/{kn.id}",
-            })
+    srs_result = await db.execute(
+        select(SRSRecord, KnowledgeNode).join(
+            KnowledgeNode, SRSRecord.node_id == KnowledgeNode.id
+        ).where(
+            SRSRecord.session_id == session_id,
+            KnowledgeNode.owner_mid == owner_mid,
+            SRSRecord.easiness_factor < 2.0,
+        ).order_by(SRSRecord.easiness_factor).limit(10)
+    )
+    for srs, kn in srs_result.fetchall():
+        weak_concepts.append({
+            "node_id": kn.id,
+            "name": kn.name,
+            "easiness_factor": round(srs.easiness_factor or 0, 2),
+            "interval_days": round(srs.interval_days or 0, 1),
+            "repetitions": srs.repetitions or 0,
+            "url": f"/tree/node/{kn.id}",
+        })
 
     # === 学习建议 ===
     dimensions = profile_data["dimensions"]
@@ -497,6 +498,7 @@ async def _compute_weakness_diagnosis(
                     KnowledgeEdge.target_node_id == node_id,
                     KnowledgeEdge.owner_mid == owner_mid,
                     KnowledgeEdge.relation_type.in_(("prerequisite", "prerequisite_of")),
+                    (KnowledgeEdge.review_status.is_(None)) | (KnowledgeEdge.review_status != "rejected"),
                 )
                 .limit(1)
             )

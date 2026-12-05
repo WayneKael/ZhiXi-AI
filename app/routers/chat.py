@@ -715,12 +715,29 @@ async def _resolve_chat_owner_mid(db: AsyncSession, session_id: Optional[str]) -
     return await _resolve_owner_mid(db, session_id)
 
 
-async def _get_history_context(db: AsyncSession, conversation_id: int, max_messages: int = 10) -> list[dict]:
-    """获取最近对话历史作为 LLM 上下文"""
+async def _get_history_context(
+    db: AsyncSession,
+    conversation_id: int,
+    owner_mid: Optional[int] = None,
+    max_messages: int = 10,
+) -> list[dict]:
+    """获取最近对话历史作为 LLM 上下文（严格校验 owner_mid 归属，防止跨租户历史注入）"""
+    if owner_mid is None:
+        return []
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.owner_mid == owner_mid,
+            )
+        )
+    ).scalar_one_or_none()
+    if conv is None:
+        return []
     result = await db.execute(
         select(ChatMessage)
         .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.desc())
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
         .limit(max_messages)
     )
     msgs = result.scalars().all()
@@ -729,17 +746,19 @@ async def _get_history_context(db: AsyncSession, conversation_id: int, max_messa
 
 
 async def _ensure_conversation(db: AsyncSession, request: ChatRequest) -> Optional[int]:
-    """确保对话存在：使用已有或自动创建"""
+    """确保对话存在（严格校验 owner_mid 归属，防止跨租户追加消息）"""
+    owner_mid = await _resolve_chat_owner_mid(db, request.session_id)
     if request.conversation_id:
-        conv = await db.get(Conversation, request.conversation_id)
+        stmt = select(Conversation).where(Conversation.id == request.conversation_id)
+        if owner_mid is not None:
+            stmt = stmt.where(Conversation.owner_mid == owner_mid)
+        conv = (await db.execute(stmt)).scalar_one_or_none()
         if conv:
             conv.updated_at = datetime.utcnow()
             return conv.id
-    # 自动创建新对话
-    owner_mid = await _resolve_chat_owner_mid(db, request.session_id)
     title = request.question[:100] if request.question else "新对话"
     conv = Conversation(
-        session_id=request.session_id,
+        session_id=request.session_id or "",
         owner_mid=owner_mid,
         title=title,
     )
@@ -754,11 +773,15 @@ async def _save_message(
     role: str,
     content: str,
     sources: Optional[list] = None,
+    session_id: Optional[str] = None,
+    owner_mid: Optional[int] = None,
 ):
     """保存一条消息到对话"""
     from datetime import datetime
     msg = ChatMessage(
         conversation_id=conversation_id,
+        session_id=session_id,
+        owner_mid=owner_mid,
         role=role,
         content=content,
         sources_json=sources,
@@ -770,19 +793,18 @@ async def _save_message(
 
 @router.get("/conversations")
 async def list_conversations(
-    session_id: str = Query(..., description="会话ID"),
+    session_id: Optional[str] = Query(None, description="会话ID"),
     limit: int = Query(20, le=50),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取当前用户的对话列表"""
-    owner_mid = await _resolve_chat_owner_mid(db, session_id)
-    query = select(Conversation)
-    if owner_mid is not None:
-        query = query.where(Conversation.owner_mid == owner_mid)
-    else:
-        query = query.where(Conversation.session_id == session_id)
+    """获取当前用户的统一对话列表（强制会话鉴权与 owner_mid 隔离）"""
+    from app.utils import require_owner_mid
+    owner_mid = await require_owner_mid(db, session_id)
     result = await db.execute(
-        query.order_by(Conversation.updated_at.desc()).limit(limit)
+        select(Conversation)
+        .where(Conversation.owner_mid == owner_mid)
+        .order_by(Conversation.updated_at.desc())
+        .limit(limit)
     )
     conversations = result.scalars().all()
 
@@ -803,12 +825,14 @@ async def list_conversations(
 
 @router.post("/conversations")
 async def create_conversation(
-    session_id: str = Query(...),
+    session_id: Optional[str] = Query(None),
     title: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """创建新对话"""
-    owner_mid = await _resolve_chat_owner_mid(db, session_id)
+    """创建新对话（强制会话鉴权）"""
+    from app.utils import require_owner_mid
+    owner_mid = await require_owner_mid(db, session_id)
+    assert session_id is not None
     conv = Conversation(
         session_id=session_id,
         owner_mid=owner_mid,
@@ -823,25 +847,45 @@ async def create_conversation(
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(
     conversation_id: int,
-    session_id: str = Query(...),
+    session_id: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取对话详情（含所有消息）"""
-    conv = await db.get(Conversation, conversation_id)
+    """获取对话详情（严格校验 owner_mid 归属，统一透出证据与可信度字段）"""
+    from app.utils import require_owner_mid
+    owner_mid = await require_owner_mid(db, session_id)
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.owner_mid == owner_mid,
+            )
+        )
+    ).scalar_one_or_none()
     if not conv:
-        raise HTTPException(status_code=404, detail="对话不存在")
+        raise HTTPException(status_code=404, detail="对话不存在或无权访问")
 
     result = await db.execute(
         select(ChatMessage)
         .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
     )
     messages = result.scalars().all()
 
     return ConversationDetailResponse(
         id=conv.id,
         title=conv.title,
-        messages=[{"id": m.id, "role": m.role, "content": m.content, "sources": m.sources_json, "created_at": m.created_at.isoformat() if m.created_at else ""} for m in messages],
+        messages=[
+            {
+                "id": m.id,
+                "role": m.role,
+                "content": m.content,
+                "sources": m.sources_json,
+                "evidence": m.evidence_json if m.evidence_json is not None else m.sources_json,
+                "grounding_status": m.grounding_status,
+                "created_at": m.created_at.isoformat() if m.created_at else "",
+            }
+            for m in messages
+        ],
         created_at=conv.created_at.isoformat() if conv.created_at else "",
         updated_at=conv.updated_at.isoformat() if conv.updated_at else "",
     )
@@ -850,14 +894,22 @@ async def get_conversation(
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: int,
-    session_id: str = Query(...),
+    session_id: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除对话"""
-    conv = await db.get(Conversation, conversation_id)
+    """删除对话（严格校验 owner_mid 归属，杜绝跨用户 IDOR 删库）"""
+    from app.utils import require_owner_mid
+    owner_mid = await require_owner_mid(db, session_id)
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.owner_mid == owner_mid,
+            )
+        )
+    ).scalar_one_or_none()
     if not conv:
-        raise HTTPException(status_code=404, detail="对话不存在")
-    # 删除关联消息
+        raise HTTPException(status_code=404, detail="对话不存在或无权访问")
     await db.execute(delete(ChatMessage).where(ChatMessage.conversation_id == conversation_id))
     await db.delete(conv)
     await db.commit()
@@ -873,10 +925,11 @@ async def ask_question(request: ChatRequest, db: AsyncSession = Depends(get_db))
         raise HTTPException(status_code=400, detail="问题不能为空")
     try:
         messages, sources, _ = await _prepare_messages(request, db)
+        owner_mid = await _resolve_chat_owner_mid(db, request.session_id)
 
-        # 注入对话历史上下文
-        if request.conversation_id:
-            history = await _get_history_context(db, request.conversation_id)
+        # 注入对话历史上下文（仅限归属当前 owner_mid 的会话）
+        if request.conversation_id and owner_mid is not None:
+            history = await _get_history_context(db, request.conversation_id, owner_mid=owner_mid)
             messages = history + messages
 
         client = _get_llm_client()
@@ -884,11 +937,17 @@ async def ask_question(request: ChatRequest, db: AsyncSession = Depends(get_db))
         answer = response.choices[0].message.content or ""
 
         # 持久化消息
-        if request.session_id:
+        if request.session_id and owner_mid is not None:
             conv_id = await _ensure_conversation(db, request)
             if conv_id:
-                await _save_message(db, conv_id, "user", request.question)
-                await _save_message(db, conv_id, "assistant", answer, sources[:5])
+                await _save_message(
+                    db, conv_id, "user", request.question,
+                    session_id=request.session_id, owner_mid=owner_mid,
+                )
+                await _save_message(
+                    db, conv_id, "assistant", answer, sources[:5],
+                    session_id=request.session_id, owner_mid=owner_mid,
+                )
 
         return ChatResponse(answer=answer, sources=sources[:5])
     except HTTPException: raise
@@ -903,37 +962,58 @@ async def ask_question_stream(request: ChatRequest, db: AsyncSession = Depends(g
         raise HTTPException(status_code=400, detail="问题不能为空")
     try:
         messages, sources, _ = await _prepare_messages(request, db)
+        owner_mid = await _resolve_chat_owner_mid(db, request.session_id)
 
-        # 注入对话历史上下文
-        if request.conversation_id:
-            history = await _get_history_context(db, request.conversation_id)
+        # 注入对话历史上下文（仅限归属当前 owner_mid 的会话）
+        if request.conversation_id and owner_mid is not None:
+            history = await _get_history_context(db, request.conversation_id, owner_mid=owner_mid)
             messages = history + messages
 
         # 持久化用户消息
         conv_id = None
-        if request.session_id:
+        if request.session_id and owner_mid is not None:
             conv_id = await _ensure_conversation(db, request)
             if conv_id:
-                await _save_message(db, conv_id, "user", request.question)
+                await _save_message(
+                    db, conv_id, "user", request.question,
+                    session_id=request.session_id, owner_mid=owner_mid,
+                )
 
         final_conv_id = conv_id
+        final_session_id = request.session_id
+        final_owner_mid = owner_mid
         client = _get_llm_client()
         full_answer_chunks: list[str] = []
 
         async def generate():
-            stream = client.chat.completions.create(model=get_model_name(), messages=messages, temperature=0.5, stream=True)
-            for chunk in stream:
-                delta = chunk.choices[0].delta
-                if delta and delta.content:
-                    full_answer_chunks.append(delta.content)
-                    yield delta.content
-            # 流结束后保存 assistant 消息
+            from app.database import get_db_context
+            stream_failed = False
+            try:
+                stream = client.chat.completions.create(model=get_model_name(), messages=messages, temperature=0.5, stream=True)
+                for chunk in stream:
+                    delta = chunk.choices[0].delta
+                    if delta and delta.content:
+                        full_answer_chunks.append(delta.content)
+                        yield delta.content
+            except Exception as stream_err:
+                stream_failed = True
+                logger.error(f"流式问答中断: {stream_err}")
+                yield "\n[流式响应中断，请稍后重试]"
+            # 流结束后通过独立事务保存 assistant 消息，避免请求级 Session 已关闭
             full_answer = "".join(full_answer_chunks)
-            # 内容安全过滤
             full_answer = filter_response(full_answer)
-            if final_conv_id and full_answer:
+            if final_conv_id and full_answer and not stream_failed:
                 try:
-                    await _save_message(db, final_conv_id, "assistant", full_answer, sources[:5])
+                    async with get_db_context() as save_db:
+                        await _save_message(
+                            save_db,
+                            final_conv_id,
+                            "assistant",
+                            full_answer,
+                            sources[:5],
+                            session_id=final_session_id,
+                            owner_mid=final_owner_mid,
+                        )
                 except Exception as e:
                     logger.warning(f"流式回答保存失败: {e}")
             yield f"\n[[SOURCES_JSON]]{json.dumps(sources, ensure_ascii=False)}"
