@@ -1,0 +1,9 @@
+[Unit]
+Description=ZhiXi v3.0 Cloud Healthcheck & Self-Heal OneShot
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bilimind
+EnvironmentFile=-/opt/bilimind/.env
+ExecStart=/usr/bin/env bash /opt/bilimind/scripts/healthcheck_cloud.sh

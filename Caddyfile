@@ -44,7 +44,16 @@
         }
     }
 
-    # 3) 其余前端页面与 /api/proxy/* 请求转发至 Next.js (localhost:3000)
+    # 3) 关键帧受控预览与 OBS 15 分钟签名路由 (C08) 直通 FastAPI
+    handle /media/frame/* {
+        reverse_proxy localhost:8000 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # 4) 其余前端页面与 /api/proxy/* 请求转发至 Next.js (localhost:3000)
     handle {
         reverse_proxy localhost:3000 {
             header_up X-Real-IP {remote_host}

@@ -1,0 +1,21 @@
+[Unit]
+Description=ZhiXi v3.0 Next.js Frontend Service
+After=network-online.target zhixi-backend.service
+Wants=zhixi-backend.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bilimind/frontend
+Environment=NODE_ENV=production
+Environment=PORT=3000
+Environment=BACKEND_URL=http://127.0.0.1:8000
+EnvironmentFile=-/opt/bilimind/.env
+ExecStart=/usr/bin/env npm run start -- -H 127.0.0.1 -p 3000
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=append:/opt/bilimind/logs/frontend.log
+StandardError=append:/opt/bilimind/logs/frontend.log
+
+[Install]
+WantedBy=multi-user.target
