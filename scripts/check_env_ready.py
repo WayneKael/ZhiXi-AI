@@ -174,7 +174,7 @@ def main() -> int:
             mark = "OK  " if val else "MISS"
             print(f"  [{mark}] {key}: {val}")
         print(f"  [DB  ] {report['probes']['database']['detail']}")
-        print(f"  [RDS ] {report['probes']['redis']['detail']}")
+        print(f"  [DCS ] {report['probes']['redis']['detail']}")
         if report["missing_hints"]:
             print("\n待补齐项:")
             for hint in report["missing_hints"]:

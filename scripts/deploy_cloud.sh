@@ -64,12 +64,11 @@ fi
 cd "$APP_DIR"
 mkdir -p logs data data/frames data/chroma_db
 
-# 1) 同步 Git 代码
+# 1) 同步 Git 代码（显式 refspec，兼容 --single-branch 克隆）
 if [ "$SKIP_GIT_PULL" -eq 0 ] && [ -d ".git" ]; then
   log "Step 1/7: Fetching and checking out branch '${BRANCH}'"
-  git fetch origin "$BRANCH"
-  git checkout "$BRANCH"
-  git pull --ff-only origin "$BRANCH"
+  git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+  git checkout -B "$BRANCH" "origin/${BRANCH}"
 else
   log "Step 1/7: Skipped git pull"
 fi
@@ -78,9 +77,11 @@ fi
 if [ ! -f ".env" ]; then
   if [ -f ".env.example" ]; then
     cp .env.example .env
-    chmod 600 .env
     log "[WARN] Created .env from .env.example — 请立即填入真实华为云与大模型密钥"
+  else
+    touch .env
   fi
+  chmod 600 .env
 fi
 
 # 若通过 --site-address 传入域名/sslip.io，自动写入或更新 .env 中的 ZHIXI_SITE_ADDRESS
@@ -90,11 +91,14 @@ if [ -n "$SITE_ADDRESS" ]; then
   else
     printf '\nZHIXI_SITE_ADDRESS=%s\n' "$SITE_ADDRESS" >> .env
   fi
-  if [ "$SITE_ADDRESS" != ":80" ]; then
-    PUBLIC_URL="https://${SITE_ADDRESS}"
-  else
-    PUBLIC_URL="http://127.0.0.1:8000"
-  fi
+  case "$SITE_ADDRESS" in
+    http://*|https://*)
+      PUBLIC_URL="$SITE_ADDRESS" ;;
+    :80)
+      PUBLIC_URL="http://127.0.0.1:8000" ;;
+    *)
+      PUBLIC_URL="https://${SITE_ADDRESS}" ;;
+  esac
   if grep -q '^ZHIXI_PUBLIC_URL=' .env 2>/dev/null; then
     sed -i "s|^ZHIXI_PUBLIC_URL=.*|ZHIXI_PUBLIC_URL=${PUBLIC_URL}|" .env
   else
@@ -154,9 +158,15 @@ else
 fi
 
 if command -v caddy >/dev/null 2>&1; then
-  log "Step 6/7: Syncing Caddyfile and reloading Caddy"
+  log "Step 6/7: Syncing Caddyfile, fixing log permissions, and validating"
+  touch "${APP_DIR}/logs/caddy-access.log"
+  if id caddy >/dev/null 2>&1; then
+    chown caddy:caddy "${APP_DIR}/logs/caddy-access.log" 2>/dev/null || true
+    chmod 755 "${APP_DIR}" "${APP_DIR}/logs" 2>/dev/null || true
+  fi
   if [ -d "/etc/caddy" ]; then
     sed "s|/opt/bilimind|${APP_DIR}|g" Caddyfile > /etc/caddy/Caddyfile
+    ZHIXI_SITE_ADDRESS="${SITE_ADDRESS:-:80}" caddy validate --config /etc/caddy/Caddyfile
   fi
   if [ -n "$SITE_ADDRESS" ] && [ -d "/etc/systemd/system" ]; then
     mkdir -p /etc/systemd/system/caddy.service.d
